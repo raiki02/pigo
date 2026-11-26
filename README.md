@@ -49,6 +49,47 @@ export DEEPSEEK_API_KEY='你的 API Key'
 
 恢复时必须指定相同的真实工作目录；使用会话保存的模型和初始项目上下文，`-model` 不覆盖恢复会话的模型。会话带排他锁，不能同时打开写入。末尾残缺记录会被裁剪并提示，中间损坏会报错。未完成工具调用标记为 interrupted，不自动重放。
 
+## 项目级 Skill
+
+新会话仅发现 `-workdir` 下的 `skills/<一级子目录>/SKILL.md`，不扫描全局、home、父目录、环境指定位置、`skill/` 或嵌套目录。目录不存在或为空时不影响启动；普通文件和没有 SKILL.md 的普通子目录会被忽略。
+
+示例布局：
+
+```text
+<workdir>/skills/test-workflow/
+  SKILL.md
+  references/    # 可选资料，不自动注入
+  scripts/       # 可选脚本，不自动执行
+```
+
+SKILL.md 示例：
+
+```markdown
+---
+name: test-workflow
+description: 用于运行项目测试、诊断失败并验证修复。
+---
+
+# 测试流程
+先读取项目说明，再选择测试命令。
+引用 references/checklist.md 时，以本 Skill 所在目录为基准。
+```
+
+支持受限 frontmatter，而非完整 YAML：
+
+- 文件开头必须是独立 `---` 行，并以独立 `---` 行闭合；支持 UTF-8 BOM、LF/CRLF。
+- `name`、`description` 必填、非空且各出现一次。支持裸字符串、JSON 风格双引号字符串、YAML 风格单引号字符串（`''` 表示一个单引号）及注释。
+- name 最多 64 字节，匹配 `[a-z0-9]+(-[a-z0-9]+)*`，项目内唯一，不要求等于目录名；description 最多 1024 字节，必须是有效 UTF-8，不含 NUL 或控制字符。
+- 合法的其他单行 `key: value` 元数据会被忽略；多行值、数组、对象、锚点及嵌套结构不支持，会明确报错。包含复杂标点的文字建议使用引号。
+- frontmatter（含 BOM、分隔符及换行）最多 16 KiB；skills 根目录最多 256 个条目，最多 64 个 Skill，序列化 JSON 索引最多 32 KiB。
+- skills 根、一级目录及 SKILL.md 不允许符号链接，即使目标也在工作目录内；SKILL.md 必须是普通文件。无效元数据、重复名称、链接、特殊文件、读取失败或超限会使新会话初始化失败，并报告路径，不部分加载。
+
+启动只保存按相对路径排序的 name、description、path 索引，不加载正文。模型根据名称和描述匹配任务，先用现有 `read` 读取相关 SKILL.md；输出截断时可通过 `offset/limit` 按行分页继续读取，但不保证能完整恢复：超过 64 KiB 输出上限的单行，其被截断的尾部无法通过行 offset/limit 取得，需缩短或拆行，不能假定已完整读取。相对引用以 SKILL.md 所在目录为基准，例如 `skills/test-workflow/references/checklist.md`；工具工作目录不改变。
+
+匹配属于提示驱动行为，不保证模型一定选择或遵循 Skill；没有专用 Skill 工具、`/skill` 指令或自动脚本执行器。Skill 是项目资料，不能覆盖系统边界、用户指令或授权；`write/edit/bash` 仍需原有确认，read 仍受文件边界和输出限制约束。
+
+恢复会话直接使用已保存的索引，不重新扫描，旧的无索引会话也不会自动升级。新增、修改或删除 Skill 后需新建会话刷新索引。索引是快照，但之后 read 的正文来自当前磁盘；文件消失会返回工具错误，已读取的历史结果仍保存在会话中。目录检查不是防御恶意并发文件替换的完整沙箱。
+
 ## 配置
 
 | 参数 | 默认值 / 行为 |
@@ -98,4 +139,4 @@ go build ./cmd/pigo
 
 测试使用临时目录和 `httptest` 模拟 DeepSeek，覆盖流式协议、工具授权、路径边界、进程组取消、会话恢复和 CLI。测试不需要 API Key，也不调用付费 API。当前已通过 macOS 测试和 Linux 交叉构建，尚未完成真实 DeepSeek API 与 Linux 运行验证。
 
-实现结构：`cmd/pigo` 负责 CLI，`internal/config` 负责配置，`internal/deepseek` 负责协议与 HTTP，`internal/tools` 负责工具，`internal/session` 负责 JSONL，`internal/agent` 负责循环。
+实现结构：`cmd/pigo` 负责 CLI，`internal/config` 负责配置，`internal/deepseek` 负责协议与 HTTP，`internal/tools` 负责工具，`internal/session` 负责 JSONL，`internal/skill` 独立管理 Skill 发现、解析、校验和索引，`internal/agent` 管理 Agent 行为与循环，并单向调用 Skill 包组织初始提示。
