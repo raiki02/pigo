@@ -1,0 +1,400 @@
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"pigo/internal/deepseek"
+)
+
+const MaxFile = 1 << 20
+const MaxOutput = 64 << 10
+
+type Authorize func(context.Context, deepseek.ToolCall) bool
+type Registry struct {
+	Workdir     string
+	BashTimeout time.Duration
+	Authorize   Authorize
+	sessionPath string
+	sessionInfo os.FileInfo
+}
+type args struct {
+	Path    *string `json:"path,omitempty"`
+	Offset  *int    `json:"offset,omitempty"`
+	Limit   *int    `json:"limit,omitempty"`
+	Content *string `json:"content,omitempty"`
+	Old     *string `json:"old_text,omitempty"`
+	New     *string `json:"new_text,omitempty"`
+	Command *string `json:"command,omitempty"`
+	Timeout *int    `json:"timeout_seconds,omitempty"`
+}
+
+func New(workdir string, timeout time.Duration, auth Authorize) (*Registry, error) {
+	p, err := filepath.Abs(workdir)
+	if err != nil {
+		return nil, err
+	}
+	p, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(p)
+	if err != nil || !st.IsDir() {
+		return nil, errors.New("workdir must be directory")
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	if timeout > 300*time.Second {
+		return nil, errors.New("bash timeout exceeds 300s")
+	}
+	return &Registry{Workdir: p, BashTimeout: timeout, Authorize: auth}, nil
+}
+
+// ProtectSession protects the opened session from write/edit, including hardlinks.
+func (r *Registry) ProtectSession(path string) error {
+	p, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	p, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("session is not a regular file")
+	}
+	r.sessionPath, r.sessionInfo = p, info
+	return nil
+}
+func Definitions() []deepseek.ToolDefinition {
+	specs := []struct{ name, desc, properties, required string }{
+		{"read", "Read a workspace text file; offset starts at 1", `"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}`, `"path"`},
+		{"write", "Create or overwrite a workspace file (requires permission)", `"path":{"type":"string"},"content":{"type":"string"}`, `"path","content"`},
+		{"edit", "Replace exactly one occurrence (requires permission)", `"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}`, `"path","old_text","new_text"`},
+		{"bash", "Run bash -lc (not a sandbox; requires permission)", `"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}`, `"command"`},
+	}
+	var defs []deepseek.ToolDefinition
+	for _, s := range specs {
+		defs = append(defs, deepseek.ToolDefinition{Type: "function", Function: deepseek.FunctionDefinition{Name: s.name, Description: s.desc, Parameters: json.RawMessage(`{"type":"object","properties":{` + s.properties + `},"required":[` + s.required + `],"additionalProperties":false}`)}})
+	}
+	return defs
+}
+func parse(name, raw string) (args, error) {
+	var a args
+	allowed := map[string]bool{}
+	required := []string{}
+	switch name {
+	case "read":
+		required = []string{"path"}
+		allowed = map[string]bool{"path": true, "offset": true, "limit": true}
+	case "write":
+		required = []string{"path", "content"}
+		allowed = map[string]bool{"path": true, "content": true}
+	case "edit":
+		required = []string{"path", "old_text", "new_text"}
+		allowed = map[string]bool{"path": true, "old_text": true, "new_text": true}
+	case "bash":
+		required = []string{"command"}
+		allowed = map[string]bool{"command": true, "timeout_seconds": true}
+	default:
+		return a, errors.New("unknown tool")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil || fields == nil {
+		return a, errors.New("arguments must be object")
+	}
+	for k, v := range fields {
+		if !allowed[k] || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return a, fmt.Errorf("invalid field %s", k)
+		}
+	}
+	for _, k := range required {
+		if _, ok := fields[k]; !ok {
+			return a, fmt.Errorf("missing field %s", k)
+		}
+	}
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&a); err != nil {
+		return a, err
+	}
+	if a.Path != nil && strings.TrimSpace(*a.Path) == "" {
+		return a, errors.New("empty path")
+	}
+	if a.Offset != nil && *a.Offset < 1 || a.Limit != nil && *a.Limit < 1 {
+		return a, errors.New("offset and limit must be positive")
+	}
+	if a.Content != nil && len(*a.Content) > MaxFile {
+		return a, errors.New("content exceeds 1 MiB")
+	}
+	if a.Old != nil && *a.Old == "" {
+		return a, errors.New("old_text is empty")
+	}
+	if a.Command != nil && strings.TrimSpace(*a.Command) == "" {
+		return a, errors.New("command is empty")
+	}
+	if a.Timeout != nil && (*a.Timeout < 1 || *a.Timeout > 300) {
+		return a, errors.New("timeout must be 1..300 seconds")
+	}
+	return a, nil
+}
+func (r *Registry) Validate(c deepseek.ToolCall) error {
+	_, err := parse(c.Function.Name, c.Function.Arguments)
+	return err
+}
+func ErrorResult(err error) string {
+	b, _ := json.Marshal(map[string]string{"error": err.Error()})
+	return string(b)
+}
+func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
+	a, err := parse(c.Function.Name, c.Function.Arguments)
+	if err != nil {
+		return ErrorResult(err)
+	}
+	if err = ctx.Err(); err != nil {
+		return ErrorResult(err)
+	}
+	if c.Function.Name != "read" && (r.Authorize == nil || !r.Authorize(ctx, c)) {
+		return ErrorResult(errors.New("permission denied"))
+	}
+	if err = ctx.Err(); err != nil {
+		return ErrorResult(err)
+	}
+	var result any
+	switch c.Function.Name {
+	case "read":
+		result, err = r.read(ctx, a)
+	case "write":
+		result, err = r.write(a)
+	case "edit":
+		result, err = r.edit(a)
+	case "bash":
+		result, err = r.bash(ctx, a)
+	}
+	if err != nil {
+		return ErrorResult(err)
+	}
+	b, err := json.Marshal(result)
+	if err != nil {
+		return ErrorResult(err)
+	}
+	return string(b)
+}
+func inside(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+func (r *Registry) path(raw string, writing bool, missing bool) (string, error) {
+	p := raw
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(r.Workdir, p)
+	}
+	p = filepath.Clean(p)
+	if !inside(r.Workdir, p) {
+		return "", errors.New("path outside workspace")
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil && missing && os.IsNotExist(err) {
+		parent := p
+		var suffix []string
+		for {
+			_, e := os.Lstat(parent)
+			if e == nil {
+				break
+			}
+			if !os.IsNotExist(e) {
+				return "", e
+			}
+			suffix = append(suffix, filepath.Base(parent))
+			next := filepath.Dir(parent)
+			if next == parent {
+				return "", err
+			}
+			parent = next
+		}
+		real, err = filepath.EvalSymlinks(parent)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				real = filepath.Join(real, suffix[i])
+			}
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if !inside(r.Workdir, real) {
+		return "", errors.New("symlink outside workspace")
+	}
+	if writing && (inside(filepath.Join(r.Workdir, ".pigo"), p) || inside(filepath.Join(r.Workdir, ".pigo"), real)) {
+		return "", errors.New("session directory is protected")
+	}
+	if writing && r.sessionInfo != nil {
+		if real == r.sessionPath {
+			return "", errors.New("session file is protected")
+		}
+		info, e := os.Stat(real)
+		if e != nil && !os.IsNotExist(e) {
+			return "", e
+		}
+		if e == nil && os.SameFile(r.sessionInfo, info) {
+			return "", errors.New("session file is protected")
+		}
+	}
+	return real, nil
+}
+func readRegular(p string, max int64) ([]byte, error) {
+	st, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Verify again before consuming bytes (not a concurrent-adversary sandbox).
+	st, err = f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, errors.New("file exceeds size limit")
+	}
+	if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+		return nil, errors.New("not a UTF-8 text file")
+	}
+	return b, nil
+}
+func (r *Registry) read(ctx context.Context, a args) (any, error) {
+	p, err := r.path(*a.Path, false, false)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Stream all bytes to validate text; retain only the requested bounded output.
+	offset, limit := 1, 2000
+	if a.Offset != nil {
+		offset = *a.Offset
+	}
+	if a.Limit != nil {
+		limit = *a.Limit
+	}
+	line := 1
+	lines := 0
+	truncated := false
+	var out strings.Builder
+	buf := make([]byte, 32<<10)
+	var carry []byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, e := f.Read(buf)
+		data := append(carry, buf[:n]...)
+		carry = nil
+		for len(data) > 0 {
+			if !utf8.FullRune(data) && e == nil {
+				carry = append(carry, data...)
+				break
+			}
+			ch, size := utf8.DecodeRune(data)
+			if ch == utf8.RuneError && size == 1 || ch == 0 {
+				return nil, errors.New("not a UTF-8 text file")
+			}
+			part := data[:size]
+			data = data[size:]
+			if line >= offset {
+				if line-offset < limit && out.Len()+len(part) <= MaxOutput && !truncated {
+					out.Write(part)
+					if lines < line-offset+1 {
+						lines = line - offset + 1
+					}
+				} else {
+					truncated = true
+				}
+			}
+			if ch == '\n' {
+				line++
+			}
+		}
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return nil, e
+		}
+	}
+	return struct {
+		Content   string `json:"content"`
+		Truncated bool   `json:"truncated"`
+		Lines     int    `json:"lines"`
+	}{out.String(), truncated, lines}, nil
+}
+func (r *Registry) write(a args) (any, error) {
+	p, err := r.path(*a.Path, true, true)
+	if err != nil {
+		return nil, err
+	}
+	if st, e := os.Stat(p); e == nil && !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	} else if e != nil && !os.IsNotExist(e) {
+		return nil, e
+	}
+	if err = os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return nil, err
+	}
+	if err = os.WriteFile(p, []byte(*a.Content), 0644); err != nil {
+		return nil, err
+	}
+	return map[string]any{"written": len(*a.Content)}, nil
+}
+func (r *Registry) edit(a args) (any, error) {
+	p, err := r.path(*a.Path, true, false)
+	if err != nil {
+		return nil, err
+	}
+	b, err := readRegular(p, MaxFile)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Count(string(b), *a.Old) != 1 {
+		return nil, errors.New("old_text must match exactly once")
+	}
+	next := strings.Replace(string(b), *a.Old, *a.New, 1)
+	if len(next) > MaxFile {
+		return nil, errors.New("edited file exceeds 1 MiB")
+	}
+	if err = os.WriteFile(p, []byte(next), 0644); err != nil {
+		return nil, err
+	}
+	return map[string]any{"edited": true}, nil
+}

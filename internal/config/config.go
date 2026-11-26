@@ -1,0 +1,94 @@
+package config
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Workdir, Prompt, Session, Model, BaseURL string
+	APIKey                                   string `json:"-"`
+	Yes                                      bool
+	MaxSteps                                 int
+	RequestTimeout, BashTimeout              time.Duration
+}
+
+// Parse takes an environment lookup to keep secrets out of tests and diagnostics.
+func Parse(args []string, getenv func(string) string) (Config, error) {
+	var c Config
+	f := flag.NewFlagSet("pigo", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	env := func(k, fallback string) string {
+		if v := getenv(k); v != "" {
+			return v
+		}
+		return fallback
+	}
+	f.StringVar(&c.Workdir, "workdir", ".", "project directory")
+	f.StringVar(&c.Prompt, "prompt", "", "single prompt")
+	f.StringVar(&c.Session, "session", "", "resume JSONL session")
+	f.StringVar(&c.Model, "model", env("DEEPSEEK_MODEL", "deepseek-flash"), "model")
+	f.StringVar(&c.BaseURL, "base-url", env("DEEPSEEK_BASE_URL", "https://api.deepseek.com"), "API base URL")
+	f.BoolVar(&c.Yes, "yes", false, "authorize side effects")
+	f.IntVar(&c.MaxSteps, "max-steps", 20, "requests per turn")
+	f.DurationVar(&c.RequestTimeout, "request-timeout", 120*time.Second, "request timeout")
+	f.DurationVar(&c.BashTimeout, "bash-timeout", 60*time.Second, "bash timeout")
+	if err := f.Parse(args); err != nil {
+		return c, err
+	}
+	if f.NArg() != 0 {
+		return c, errors.New("unexpected positional arguments")
+	}
+	if c.MaxSteps <= 0 || c.RequestTimeout <= 0 || c.BashTimeout <= 0 || c.BashTimeout > 300*time.Second {
+		return c, errors.New("invalid limits or timeout (bash maximum 300s)")
+	}
+	if strings.TrimSpace(c.Model) == "" {
+		return c, errors.New("model is empty")
+	}
+	if len(c.Prompt) > 64<<10 {
+		return c, errors.New("prompt exceeds 64 KiB")
+	}
+	if err := ValidateURL(c.BaseURL); err != nil {
+		return c, err
+	}
+	abs, err := filepath.Abs(c.Workdir)
+	if err != nil {
+		return c, err
+	}
+	c.Workdir, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return c, fmt.Errorf("workdir: %w", err)
+	}
+	st, err := os.Stat(c.Workdir)
+	if err != nil || !st.IsDir() {
+		return c, errors.New("workdir must be a directory")
+	}
+	c.APIKey = getenv("DEEPSEEK_API_KEY")
+	if strings.TrimSpace(c.APIKey) == "" {
+		return c, errors.New("DEEPSEEK_API_KEY is required")
+	}
+	return c, nil
+}
+
+func ValidateURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("invalid base URL")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Scheme == "http" && (strings.EqualFold(u.Hostname(), "localhost") || ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return errors.New("base URL requires HTTPS (HTTP allowed only on loopback)")
+}
