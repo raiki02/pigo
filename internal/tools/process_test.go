@@ -19,6 +19,7 @@ import (
 func TestBash(t *testing.T) {
 	dir := t.TempDir()
 	r, _ := New(dir, time.Second, func(context.Context, deepseek.ToolCall) bool { return true })
+	r.SetBusinessAllowed(true)
 	t.Setenv("DEEPSEEK_API_KEY", "fake-test-key")
 	for _, tc := range []struct {
 		cmd       string
@@ -53,6 +54,7 @@ func TestBash(t *testing.T) {
 func TestProcessCancel(t *testing.T) {
 	dir := t.TempDir()
 	r, _ := New(dir, 500*time.Millisecond, func(context.Context, deepseek.ToolCall) bool { return true })
+	r.SetBusinessAllowed(true)
 	for _, cancelParent := range []bool{false, true} {
 		pidfile := filepath.Join(dir, fmt.Sprintf("pid-%t", cancelParent))
 		cmd := fmt.Sprintf("sleep 30 & child=$!; printf '%%s' \"$child\" > %q; wait", pidfile)

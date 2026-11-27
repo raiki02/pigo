@@ -19,6 +19,153 @@ import (
 
 const Version = 1
 
+const WorkflowVersion = 1
+
+type Mode string
+
+const (
+	ModeAuto    Mode = "auto"
+	ModePlan    Mode = "plan"
+	ModeExecute Mode = "execute"
+)
+
+type Phase string
+
+const (
+	PhaseAutoActive       Phase = "auto_active"
+	PhasePlanning         Phase = "planning"
+	PhaseDirectExecuting  Phase = "direct_executing"
+	PhaseAwaitingApproval Phase = "awaiting_approval"
+	PhaseExecuting        Phase = "executing"
+	PhaseFinished         Phase = "finished"
+	PhaseFailed           Phase = "failed"
+	PhaseCanceled         Phase = "canceled"
+)
+
+// PlanReference uses zero-based indexes into Load's complete original history.
+// ToolMessage is a pointer so an absent index differs from index zero.
+type PlanReference struct {
+	Kind             string `json:"kind"`
+	AssistantMessage int    `json:"assistant_message"`
+	ToolCallID       string `json:"tool_call_id,omitempty"`
+	ToolMessage      *int   `json:"tool_message,omitempty"`
+}
+
+// Workflow is task state, not a model message or a session mode preference.
+// A nil LatestWorkflow means ready/locked, including for legacy sessions.
+type Workflow struct {
+	Version     int            `json:"version"`
+	TaskID      int            `json:"task_id"`
+	Mode        Mode           `json:"mode"`
+	Phase       Phase          `json:"phase"`
+	UserMessage int            `json:"user_message"`
+	Plan        *PlanReference `json:"plan,omitempty"`
+}
+
+// strictObject preserves field presence and rejects duplicate keys (including
+// escaped spellings), null values, case aliases, and trailing JSON.
+func strictObject(b []byte, required, optional []string) (map[string]json.RawMessage, error) {
+	if !utf8.Valid(b) {
+		return nil, errors.New("invalid UTF-8 JSON")
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	t, err := d.Token()
+	if err != nil || t != json.Delim('{') {
+		return nil, errors.New("expected JSON object")
+	}
+	allowed := map[string]bool{}
+	for _, k := range append(append([]string(nil), required...), optional...) {
+		allowed[k] = true
+	}
+	fields := map[string]json.RawMessage{}
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		k, ok := t.(string)
+		if !ok || !allowed[k] || fields[k] != nil {
+			return nil, errors.New("unknown or duplicate JSON field")
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, err
+		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, errors.New("null JSON field")
+		}
+		fields[k] = value
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return nil, errors.New("trailing JSON")
+	}
+	for _, k := range required {
+		if fields[k] == nil {
+			return nil, errors.New("missing JSON field: " + k)
+		}
+	}
+	return fields, nil
+}
+
+func (w *Workflow) UnmarshalJSON(b []byte) error {
+	if _, err := strictObject(b, []string{"version", "task_id", "mode", "phase", "user_message"}, []string{"plan"}); err != nil {
+		return err
+	}
+	type plain Workflow
+	var v plain
+	if err := decode(b, &v); err != nil {
+		return err
+	}
+	*w = Workflow(v)
+	return nil
+}
+
+func (p *PlanReference) UnmarshalJSON(b []byte) error {
+	fields, err := strictObject(b, []string{"kind", "assistant_message"}, []string{"tool_call_id", "tool_message"})
+	if err != nil {
+		return err
+	}
+	type plain PlanReference
+	var v plain
+	if err := decode(b, &v); err != nil {
+		return err
+	}
+	switch v.Kind {
+	case "propose_plan":
+		if fields["tool_call_id"] == nil || fields["tool_message"] == nil || v.ToolCallID == "" {
+			return errors.New("incomplete propose_plan reference")
+		}
+	case "assistant_stop":
+		if fields["tool_call_id"] != nil || fields["tool_message"] != nil {
+			return errors.New("mixed plan reference fields")
+		}
+	default:
+		return errors.New("unknown plan reference kind")
+	}
+	*p = PlanReference(v)
+	return nil
+}
+
+// ParsePlanArguments is shared with future Agent preflight. Return the original
+// decoded body, not its trimmed form; the limit applies to decoded UTF-8 bytes.
+func ParsePlanArguments(arguments string) (string, error) {
+	fields, err := strictObject([]byte(arguments), []string{"plan"}, nil)
+	if err != nil {
+		return "", fmt.Errorf("invalid propose_plan arguments: %w", err)
+	}
+	var plan string
+	if err := decode(fields["plan"], &plan); err != nil {
+		return "", errors.New("propose_plan plan must be a string")
+	}
+	if !utf8.ValidString(plan) || strings.TrimSpace(plan) == "" || len(plan) > 32768 {
+		return "", errors.New("propose_plan plan must be nonempty UTF-8 and at most 32768 bytes")
+	}
+	return plan, nil
+}
+
 // Compaction covers the first ThroughMessage original messages. The count is
 // also the starting index of the retained suffix; it is not a message ID.
 type Compaction struct {
@@ -37,6 +184,7 @@ type record struct {
 	Metadata   *Metadata         `json:"metadata,omitempty"`
 	Message    *deepseek.Message `json:"message,omitempty"`
 	Compaction *Compaction       `json:"compaction,omitempty"`
+	Workflow   *Workflow         `json:"workflow,omitempty"`
 }
 
 func (r *record) UnmarshalJSON(b []byte) error {
@@ -44,14 +192,14 @@ func (r *record) UnmarshalJSON(b []byte) error {
 	// explicit null payload are invalid too.
 	type plain record
 	var decoded plain
+	fields, err := strictObject(b, []string{"type"}, []string{"metadata", "message", "compaction", "workflow"})
+	if err != nil {
+		return err
+	}
 	if err := decode(b, &decoded); err != nil {
 		return err
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(b, &fields); err != nil {
-		return err
-	}
-	for _, field := range []string{"metadata", "message", "compaction"} {
+	for _, field := range []string{"metadata", "message", "compaction", "workflow"} {
 		_, present := fields[field]
 		if present != (decoded.Type == field) {
 			return errors.New("invalid or mixed session record fields")
@@ -70,6 +218,10 @@ func (r *record) UnmarshalJSON(b []byte) error {
 		if decoded.Compaction == nil {
 			return errors.New("missing compaction")
 		}
+	case "workflow":
+		if decoded.Workflow == nil {
+			return errors.New("missing workflow")
+		}
 	default:
 		return errors.New("unknown session record type")
 	}
@@ -84,7 +236,14 @@ type Store struct {
 	Warnings   []string
 	messages   []deepseek.Message
 	compaction *Compaction
-	failed     bool
+	workflow   *Workflow
+	// Messages present when the current task's starting record was synced.
+	workflowStart int
+	// Beginning of the current execution attempt, reset after each approval.
+	// Unlike workflowStart, this must not allow the planning response to finish
+	// an approved execution that has never produced its own final assistant.
+	executionStart int
+	failed         bool
 }
 
 func Open(path, workdir, model string) (*Store, error) {
@@ -235,6 +394,11 @@ func (s *Store) load(root string) error {
 					return fmt.Errorf("invalid compaction at session line %d: %w", n+1, err)
 				}
 				s.compaction = rec.Compaction
+			case "workflow":
+				if err := s.validateWorkflow(*rec.Workflow); err != nil {
+					return fmt.Errorf("invalid workflow at session line %d: %w", n+1, err)
+				}
+				s.publishWorkflow(*rec.Workflow)
 			default:
 				return errors.New("invalid session record after metadata")
 			}
@@ -301,6 +465,228 @@ func clone(ms []deepseek.Message) []deepseek.Message {
 	return out
 }
 func (s *Store) Load() []deepseek.Message { return clone(s.messages) }
+
+func cloneWorkflow(w *Workflow) *Workflow {
+	if w == nil {
+		return nil
+	}
+	out := *w
+	if w.Plan != nil {
+		p := *w.Plan
+		if p.ToolMessage != nil {
+			i := *p.ToolMessage
+			p.ToolMessage = &i
+		}
+		out.Plan = &p
+	}
+	return &out
+}
+
+func (s *Store) LatestWorkflow() *Workflow { return cloneWorkflow(s.workflow) }
+
+func terminal(p Phase) bool {
+	return p == PhaseFinished || p == PhaseFailed || p == PhaseCanceled
+}
+
+func initialPhase(m Mode) Phase {
+	switch m {
+	case ModeAuto:
+		return PhaseAutoActive
+	case ModePlan:
+		return PhasePlanning
+	case ModeExecute:
+		return PhaseDirectExecuting
+	}
+	return ""
+}
+
+func samePlan(a, b *PlanReference) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a.Kind != b.Kind || a.AssistantMessage != b.AssistantMessage || a.ToolCallID != b.ToolCallID {
+		return false
+	}
+	if a.ToolMessage == nil || b.ToolMessage == nil {
+		return a.ToolMessage == nil && b.ToolMessage == nil
+	}
+	return *a.ToolMessage == *b.ToolMessage
+}
+
+// PlanText validates a reference against the current task and complete history.
+// It does not infer a stop from text or confer approval; that comes from a
+// validated workflow transition. Useful for later Agent recovery/reference data.
+func (s *Store) PlanText(p PlanReference) (string, error) {
+	if s.workflow == nil || p.AssistantMessage < s.workflowStart || p.AssistantMessage >= len(s.messages) {
+		return "", errors.New("plan assistant outside current task or existing messages")
+	}
+	for _, m := range s.messages[s.workflow.UserMessage+1:] {
+		if m.Role == "user" {
+			return "", errors.New("plan belongs to a superseded task")
+		}
+	}
+	m := s.messages[p.AssistantMessage]
+	if m.Role != "assistant" || m.ToolCallID != "" {
+		return "", errors.New("plan source is not assistant")
+	}
+	switch p.Kind {
+	case "assistant_stop":
+		if s.workflow.Mode != ModePlan || p.ToolCallID != "" || p.ToolMessage != nil || len(m.ToolCalls) != 0 || !utf8.ValidString(m.Content) || strings.TrimSpace(m.Content) == "" {
+			return "", errors.New("invalid planning assistant_stop source")
+		}
+		return m.Content, nil
+	case "propose_plan":
+		if s.workflow.Mode != ModeAuto && s.workflow.Mode != ModePlan {
+			return "", errors.New("propose_plan not allowed in task mode")
+		}
+		if len(m.ToolCalls) != 1 || p.ToolMessage == nil || *p.ToolMessage != p.AssistantMessage+1 || *p.ToolMessage >= len(s.messages) {
+			return "", errors.New("propose_plan requires a unique call and existing adjacent result")
+		}
+		c := m.ToolCalls[0]
+		if c.ID == "" || c.ID != p.ToolCallID || c.Type != "function" || c.Function.Name != "propose_plan" {
+			return "", errors.New("invalid propose_plan call identity")
+		}
+		plan, err := ParsePlanArguments(c.Function.Arguments)
+		if err != nil {
+			return "", err
+		}
+		result := s.messages[*p.ToolMessage]
+		if result.Role != "tool" || result.ToolCallID != c.ID || len(result.ToolCalls) != 0 {
+			return "", errors.New("invalid propose_plan tool result")
+		}
+		fields, err := strictObject([]byte(result.Content), []string{"status"}, nil)
+		if err != nil {
+			return "", errors.New("invalid plan_received confirmation")
+		}
+		var status string
+		if decode(fields["status"], &status) != nil || status != "plan_received" {
+			return "", errors.New("tool result did not confirm plan_received")
+		}
+		return plan, nil
+	default:
+		return "", errors.New("unknown plan reference kind")
+	}
+}
+
+func (s *Store) validateWorkflow(w Workflow) error {
+	if w.Version != WorkflowVersion {
+		return errors.New("unsupported workflow version")
+	}
+	if w.TaskID <= 0 || initialPhase(w.Mode) == "" {
+		return errors.New("invalid workflow task ID or mode")
+	}
+	pending, err := validate(s.messages)
+	if err != nil {
+		return err
+	}
+	if len(pending) != 0 {
+		return errors.New("cannot transition workflow with pending tool calls")
+	}
+	if w.UserMessage < 0 || w.UserMessage >= len(s.messages) || s.messages[w.UserMessage].Role != "user" {
+		return errors.New("workflow input must reference an existing user message")
+	}
+	for _, m := range s.messages[w.UserMessage+1:] {
+		if m.Role == "user" {
+			return errors.New("workflow input is not current task")
+		}
+	}
+	old := s.workflow
+	if old == nil || w.TaskID != old.TaskID {
+		next := 1
+		if old != nil {
+			if !terminal(old.Phase) || w.UserMessage <= old.UserMessage {
+				return errors.New("previous task must terminate before replacement")
+			}
+			next = old.TaskID + 1
+		}
+		if w.TaskID != next || w.Phase != initialPhase(w.Mode) || w.Plan != nil || w.UserMessage != len(s.messages)-1 {
+			return errors.New("invalid task start, sequence, or plan")
+		}
+		return nil
+	}
+	if w.Mode != old.Mode || w.UserMessage != old.UserMessage {
+		return errors.New("task mode and input snapshots are immutable")
+	}
+	allowed := false
+	switch old.Phase {
+	case PhaseAutoActive, PhasePlanning:
+		allowed = w.Phase == PhaseAwaitingApproval || w.Phase == PhaseFailed || w.Phase == PhaseCanceled || (old.Phase == PhaseAutoActive && w.Phase == PhaseFinished)
+	case PhaseDirectExecuting:
+		allowed = terminal(w.Phase)
+	case PhaseAwaitingApproval:
+		allowed = w.Phase == PhaseExecuting || w.Phase == PhaseFailed || w.Phase == PhaseCanceled
+	case PhaseExecuting:
+		// Interrupted approved execution may return to await for reapproval.
+		allowed = terminal(w.Phase) || w.Phase == PhaseAwaitingApproval
+	}
+	if !allowed {
+		return errors.New("illegal workflow phase transition")
+	}
+	if old.Plan != nil {
+		if !samePlan(old.Plan, w.Plan) {
+			return errors.New("current plan reference is immutable")
+		}
+	} else if w.Phase != PhaseAwaitingApproval && w.Plan != nil {
+		return errors.New("plan may only be introduced by awaiting_approval")
+	}
+	if w.Phase == PhaseAwaitingApproval || w.Phase == PhaseExecuting {
+		if w.Plan == nil {
+			return errors.New("approval requires a complete current plan")
+		}
+	}
+	if w.Plan != nil {
+		if _, err := s.PlanText(*w.Plan); err != nil {
+			return err
+		}
+		if old.Plan == nil {
+			if w.Plan.Kind == "assistant_stop" && old.Phase != PhasePlanning {
+				return errors.New("assistant_stop submission requires planning")
+			}
+			last := w.Plan.AssistantMessage
+			if w.Plan.ToolMessage != nil {
+				last = *w.Plan.ToolMessage
+			}
+			if last != len(s.messages)-1 {
+				return errors.New("submission must reference the latest completed response")
+			}
+		}
+	}
+	if w.Phase == PhaseFinished {
+		m := s.messages[len(s.messages)-1]
+		if len(s.messages) <= s.executionStart || m.Role != "assistant" || len(m.ToolCalls) != 0 {
+			return errors.New("finished requires a final assistant without tools")
+		}
+	}
+	return nil
+}
+
+func (s *Store) publishWorkflow(w Workflow) {
+	if s.workflow == nil || s.workflow.TaskID != w.TaskID {
+		s.workflowStart = len(s.messages)
+		s.executionStart = len(s.messages)
+	}
+	if w.Phase == PhaseExecuting {
+		s.executionStart = len(s.messages)
+	}
+	s.workflow = cloneWorkflow(&w)
+}
+
+// AppendWorkflow validates at the current log position, Syncs, then publishes.
+// No recovery transitions, messages, or tool execution are synthesized here.
+func (s *Store) AppendWorkflow(w Workflow) error {
+	if s.failed || s.file == nil {
+		return errors.New("session is closed or failed")
+	}
+	w = *cloneWorkflow(&w)
+	if err := s.validateWorkflow(w); err != nil {
+		return err
+	}
+	if err := s.write(record{Type: "workflow", Workflow: &w}); err != nil {
+		return err
+	}
+	s.publishWorkflow(w)
+	return nil
+}
 
 // LatestCompaction returns an independent snapshot, or nil when none exists.
 func (s *Store) LatestCompaction() *Compaction {

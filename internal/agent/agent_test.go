@@ -34,6 +34,8 @@ func TestFactoryProtectsActualSession(t *testing.T) {
 	if _, err := New(nil, r, s, 20); err != nil {
 		t.Fatal(err)
 	}
+	// This test exercises file protection separately from the workflow gate.
+	r.SetBusinessAllowed(true)
 	before, err := os.ReadFile(s.Path)
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +108,20 @@ func response(id, name string, args any) deepseek.Response {
 	b, _ := json.Marshal(args)
 	return deepseek.Response{Message: deepseek.Message{Role: "assistant", ToolCalls: []deepseek.ToolCall{{ID: id, Type: "function", Function: deepseek.FunctionCall{Name: name, Arguments: string(b)}}}}, FinishReason: "tool_calls"}
 }
+
+// Ordinary audit protocol messages can be followed by a request-local reference.
+func lastProtocolMessage(messages []deepseek.Message) deepseek.Message {
+	last := len(messages) - 1
+	if last >= 0 && strings.HasPrefix(messages[last].Content, "Current task reference data ") {
+		last--
+	}
+	return messages[last]
+}
+
+func savedRequestSystem(m deepseek.Message) deepseek.Message {
+	m.Content = strings.SplitN(m.Content, "\n\nTrusted current workflow control:", 2)[0]
+	return m
+}
 func setup(t *testing.T, m Model, auth tools.Authorize, steps int) (*Agent, *session.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -132,10 +148,10 @@ func TestHTTPRepairLoop(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req deepseek.Request
 		json.NewDecoder(r.Body).Decode(&req)
-		if step > 0 && req.Messages[len(req.Messages)-1].Role != "tool" {
+		if step > 0 && lastProtocolMessage(req.Messages).Role != "tool" {
 			t.Error("missing tool result")
 		}
-		if step == 3 && !strings.Contains(req.Messages[len(req.Messages)-1].Content, `"exit_code":1`) {
+		if step == 3 && !strings.Contains(lastProtocolMessage(req.Messages).Content, `"exit_code":1`) {
 			t.Error("expected failing test")
 		}
 		var res deepseek.Response
@@ -516,7 +532,7 @@ func TestSkillReadLoopAndPersistence(t *testing.T) {
 			}
 			return response("skill-read", "read", map[string]any{"path": "skills/workflow/SKILL.md"}), nil
 		case 2:
-			last := messages[len(messages)-1]
+			last := lastProtocolMessage(messages)
 			result := decodeSkillRead(t, last, "skill-read")
 			if result.Error != "" || result.Truncated || result.Content != string(full) {
 				t.Fatal("body missing from subsequent request", result)
@@ -524,14 +540,14 @@ func TestSkillReadLoopAndPersistence(t *testing.T) {
 			toolMessages = append(toolMessages, last)
 			return response("reference-read", "read", map[string]any{"path": "skills/workflow/references/guide.txt"}), nil
 		case 3:
-			last := messages[len(messages)-1]
+			last := lastProtocolMessage(messages)
 			if got := decodeSkillRead(t, last, "reference-read"); got.Error != "" || got.Content != "SKILL_RELATIVE_REFERENCE" {
 				t.Fatal(got)
 			}
 			toolMessages = append(toolMessages, last)
 			return response("root-read", "read", map[string]any{"path": "references/guide.txt"}), nil
 		case 4:
-			last := messages[len(messages)-1]
+			last := lastProtocolMessage(messages)
 			if got := decodeSkillRead(t, last, "root-read"); got.Error != "" || got.Content != "WORKDIR_REFERENCE" {
 				t.Fatal("read workdir changed", got)
 			}
@@ -597,7 +613,7 @@ func TestSkillDoesNotGrantAuthorization(t *testing.T) {
 				case 1:
 					return response("read", "read", map[string]any{"path": "skills/unsafe/SKILL.md"}), nil
 				case 2:
-					if got := decodeSkillRead(t, messages[len(messages)-1], "read"); got.Error != "" || got.Content != string(before) {
+					if got := decodeSkillRead(t, lastProtocolMessage(messages), "read"); got.Error != "" || got.Content != string(before) {
 						t.Fatal(got)
 					}
 					res := response("write", "write", map[string]any{"path": "created", "content": "unauthorized"})
@@ -607,7 +623,7 @@ func TestSkillDoesNotGrantAuthorization(t *testing.T) {
 					return res, nil
 				case 3:
 					for i, id := range []string{"write", "edit", "bash"} {
-						got := decodeSkillRead(t, messages[len(messages)-3+i], id)
+						got := decodeSkillRead(t, messages[len(messages)-4+i], id)
 						if got.Error != "permission denied" {
 							t.Fatal("Skill bypassed permission", got)
 						}
@@ -658,7 +674,7 @@ func TestSkillReadBoundaries(t *testing.T) {
 	step := 0
 	model := fakeModel{func(_ context.Context, messages []deepseek.Message) (deepseek.Response, error) {
 		if step > 0 {
-			got := decodeSkillRead(t, messages[len(messages)-1], fmt.Sprint(step-1))
+			got := decodeSkillRead(t, lastProtocolMessage(messages), fmt.Sprint(step-1))
 			if step == 1 {
 				if got.Error != "" || !strings.Contains(got.Content, "Read outside references.") {
 					t.Fatal(got)
@@ -703,7 +719,7 @@ func TestSkillReadPaginationAndOutputLimits(t *testing.T) {
 			var pages strings.Builder
 			model := fakeModel{func(_ context.Context, messages []deepseek.Message) (deepseek.Response, error) {
 				if step > 0 {
-					got := decodeSkillRead(t, messages[len(messages)-1], fmt.Sprint(step))
+					got := decodeSkillRead(t, lastProtocolMessage(messages), fmt.Sprint(step))
 					if got.Error != "" || len(got.Content) > tools.MaxOutput {
 						t.Fatal(got.Error, len(got.Content))
 					}
@@ -849,7 +865,7 @@ func TestSkillRecoveryDoesNotScanOrUpgrade(t *testing.T) {
 				requests := 0
 				model := fakeModel{func(_ context.Context, messages []deepseek.Message) (deepseek.Response, error) {
 					requests++
-					if len(messages) != 2 || !reflect.DeepEqual(messages[:1], snapshot) {
+					if len(messages) != 2 || !reflect.DeepEqual(savedRequestSystem(messages[0]), snapshot[0]) {
 						t.Fatal("model did not receive original system snapshot", messages)
 					}
 					return deepseek.Response{Message: deepseek.Message{Role: "assistant", Content: "no unrelated skill needed"}, FinishReason: "stop"}, nil
@@ -903,7 +919,7 @@ func TestSkillNewSessionRefreshAndOldBodyIsLive(t *testing.T) {
 			requests := 0
 			model := fakeModel{func(_ context.Context, messages []deepseek.Message) (deepseek.Response, error) {
 				requests++
-				if !reflect.DeepEqual(messages[0], snapshot) {
+				if !reflect.DeepEqual(savedRequestSystem(messages[0]), snapshot) {
 					t.Fatal("old system index changed", messages[0])
 				}
 				if requests == 1 {
@@ -912,7 +928,7 @@ func TestSkillNewSessionRefreshAndOldBodyIsLive(t *testing.T) {
 				if requests != 2 {
 					t.Fatal("unexpected request")
 				}
-				got := decodeSkillRead(t, messages[len(messages)-1], "live-read")
+				got := decodeSkillRead(t, lastProtocolMessage(messages), "live-read")
 				if missing {
 					if !strings.Contains(got.Error, "no such file") || got.Content != "" {
 						t.Fatal("missing skill not reported", got)
@@ -950,7 +966,7 @@ func TestAutomaticCompactionLoopAndLargeAuditLog(t *testing.T) {
 			return summaryResponse("historical facts; no continuing tool authorization"), nil
 		}
 		normal++
-		if sizeCheck(ms) != nil || !reflect.DeepEqual(ms[0], store.Load()[0]) {
+		if sizeCheck(ms) != nil || !reflect.DeepEqual(savedRequestSystem(ms[0]), store.Load()[0]) {
 			t.Fatal("invalid normal effective view")
 		}
 		switch normal {

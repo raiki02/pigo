@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ func TestActualSessionProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.SetBusinessAllowed(true)
 	path := filepath.Join(dir, "active.jsonl")
 	content := []byte("session contents\n")
 	if err := os.WriteFile(path, content, 0600); err != nil {
@@ -75,9 +77,141 @@ type deepCall struct{ name, raw string }
 func execute(r *Registry, c deepCall) string {
 	return r.Execute(context.Background(), toolCall(c.name, c.raw))
 }
+
+func TestBusinessGate(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, target, want string
+	}{
+		{"write", `{"path":"sub/written","content":"new"}`, "sub/written", "new"},
+		{"edit", `{"path":"existing","old_text":"old","new_text":"new"}`, "existing", "new"},
+		{"bash", `{"command":"printf new > marker"}`, "marker", "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			authCalls := 0
+			r, err := New(dir, 0, func(context.Context, deepseek.ToolCall) bool {
+				authCalls++
+				return true // Equivalent to the CLI's -yes authorization.
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "existing"), []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			c := toolCall(tc.name, tc.raw)
+			assertLocked := func() {
+				t.Helper()
+				before := authCalls
+				if err := r.Validate(c); !errors.Is(err, ErrBusinessLocked) {
+					t.Fatalf("Validate: %v", err)
+				}
+				var result map[string]string
+				if s := r.Execute(context.Background(), c); json.Unmarshal([]byte(s), &result) != nil || result["error"] != ErrBusinessLocked.Error() {
+					t.Fatalf("Execute: %s", s)
+				}
+				if authCalls != before {
+					t.Fatal("locked execution called Authorize")
+				}
+			}
+			assertUnchanged := func() {
+				t.Helper()
+				b, err := os.ReadFile(filepath.Join(dir, "existing"))
+				if err != nil || string(b) != "old" {
+					t.Fatalf("edit side effect: %q, %v", b, err)
+				}
+				for _, path := range []string{"sub", "marker"} {
+					if _, err := os.Stat(filepath.Join(dir, path)); !os.IsNotExist(err) {
+						t.Fatalf("unexpected side effect at %s: %v", path, err)
+					}
+				}
+			}
+			assertLocked()
+			assertUnchanged()
+			read := toolCall("read", `{"path":"existing"}`)
+			if err := r.Validate(read); err != nil {
+				t.Fatal(err)
+			}
+			if s := r.Execute(context.Background(), read); !strings.Contains(s, `"content":"old"`) || authCalls != 0 {
+				t.Fatalf("locked read: %s, authorizations: %d", s, authCalls)
+			}
+
+			r.SetBusinessAllowed(true)
+			if err := r.Validate(c); err != nil {
+				t.Fatal(err)
+			}
+			// A successful preflight must not bypass a subsequently closed gate.
+			r.SetBusinessAllowed(false)
+			assertLocked()
+			assertUnchanged()
+			r.SetBusinessAllowed(true)
+			for _, auth := range []Authorize{nil, func(context.Context, deepseek.ToolCall) bool {
+				authCalls++
+				return false
+			}} {
+				r.Authorize = auth
+				if s := r.Execute(context.Background(), c); s != ErrorResult(errors.New("permission denied")) {
+					t.Fatal(s)
+				}
+				assertUnchanged()
+			}
+			r.Authorize = func(context.Context, deepseek.ToolCall) bool {
+				authCalls++
+				return true
+			}
+			before := authCalls
+			if s := r.Execute(context.Background(), c); strings.Contains(s, `"error"`) || authCalls != before+1 {
+				t.Fatalf("allowed execution: %s, authorizations: %d", s, authCalls)
+			}
+			b, err := os.ReadFile(filepath.Join(dir, tc.target))
+			if err != nil || string(b) != tc.want {
+				t.Fatalf("allowed side effect: %q, %v", b, err)
+			}
+			r.SetBusinessAllowed(false)
+			assertLocked()
+		})
+	}
+}
+
+func TestRegistryToolSet(t *testing.T) {
+	defs := Definitions()
+	want := []string{"read", "write", "edit", "bash"}
+	if len(defs) != len(want) {
+		t.Fatalf("definitions: %+v", defs)
+	}
+	for i, name := range want {
+		if defs[i].Function.Name != name {
+			t.Fatalf("definition %d: %+v", i, defs[i])
+		}
+	}
+	r, err := New(t.TempDir(), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, allowed := range []bool{false, true} {
+		r.SetBusinessAllowed(allowed)
+		c := toolCall("propose_plan", `{"plan":"not a Registry tool"}`)
+		if err := r.Validate(c); err == nil || err.Error() != "unknown tool" {
+			t.Fatalf("Validate: %v", err)
+		}
+		if s := r.Execute(context.Background(), c); s != ErrorResult(errors.New("unknown tool")) {
+			t.Fatal(s)
+		}
+		// Argument errors remain checked before workflow permission.
+		c = toolCall("write", `{"path":"x"}`)
+		if err := r.Validate(c); err == nil || err.Error() != "missing field content" {
+			t.Fatalf("Validate: %v", err)
+		}
+		if s := r.Execute(context.Background(), c); s != ErrorResult(errors.New("missing field content")) {
+			t.Fatal(s)
+		}
+	}
+}
+
 func TestFiles(t *testing.T) {
 	dir := t.TempDir()
 	r, _ := New(dir, 0, func(context.Context, deepseek.ToolCall) bool { return true })
+	r.SetBusinessAllowed(true)
 	if s := execute(r, call("write", map[string]any{"path": "sub/f", "content": "one\ntwo\nthree\n"})); strings.Contains(s, "error") {
 		t.Fatal(s)
 	}
@@ -118,6 +252,7 @@ func TestFiles(t *testing.T) {
 func TestBoundary(t *testing.T) {
 	dir, out := t.TempDir(), t.TempDir()
 	r, _ := New(dir, 0, func(context.Context, deepseek.ToolCall) bool { return true })
+	r.SetBusinessAllowed(true)
 	os.WriteFile(filepath.Join(out, "secret"), []byte("secret"), 0600)
 	os.Symlink(out, filepath.Join(dir, "link"))
 	for _, name := range []string{"read", "write", "edit"} {

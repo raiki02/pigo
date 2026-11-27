@@ -10,7 +10,6 @@ import (
 
 	"pigo/internal/deepseek"
 	"pigo/internal/session"
-	"pigo/internal/tools"
 )
 
 const (
@@ -176,13 +175,26 @@ func safeCuts(history []deepseek.Message) ([]int, []int, error) {
 // Compact ignores Auto and the trigger. A no-op does not contact the model.
 // No candidate is published until every summary and the final view is valid.
 func (a *Agent) Compact(ctx context.Context) error {
-	_, err := a.compact(ctx, nil, tools.Definitions())
+	var defs []deepseek.ToolDefinition
+	var extras requestExtras
+	if w := a.Store.LatestWorkflow(); w != nil {
+		defs = workflowDefinitions(*w)
+		extras.control = workflowControl(*w, defs)
+		if !workflowTerminal(w.Phase) {
+			var err error
+			extras, err = a.workflowExtras(*w, defs)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	_, err := a.compact(ctx, nil, defs, extras)
 	return err
 }
 
 // input is budgeted but is not part of history: it must never be summarized
 // or covered by a checkpoint. Return the validated view for request reuse.
-func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition) (prepared []deepseek.Message, result error) {
+func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition, extras ...requestExtras) (prepared []deepseek.Message, result error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -217,7 +229,7 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 	if err != nil {
 		return nil, err
 	}
-	before = contextWithInput(before, input)
+	before = requestView(before, input, extras)
 	beforeBudget, err := serializedBudget(before, defs)
 	if err != nil {
 		return nil, err
@@ -268,7 +280,7 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 		if err != nil {
 			return nil, err
 		}
-		minBudget, err := serializedBudget(contextWithInput(minView, input), defs)
+		minBudget, err := serializedBudget(requestView(minView, input, extras), defs)
 		if err != nil {
 			return nil, err
 		}
@@ -286,7 +298,7 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 		if err != nil {
 			return nil, err
 		}
-		view = contextWithInput(view, input)
+		view = requestView(view, input, extras)
 		budget, err := serializedBudget(view, defs)
 		if err != nil {
 			return nil, err
@@ -314,9 +326,22 @@ func contextWithInput(messages []deepseek.Message, input *deepseek.Message) []de
 	return messages
 }
 
+// Every budget and returned request uses exactly this transformation. The
+// original history/checkpoint stays untouched; references cannot be cut away.
+func requestView(messages []deepseek.Message, input *deepseek.Message, extras []requestExtras) []deepseek.Message {
+	view := cloneContext(messages)
+	for _, e := range extras {
+		if len(view) > 0 && view[0].Role == "system" {
+			view[0].Content += e.control
+		}
+		view = contextWithInput(view, e.reference)
+	}
+	return contextWithInput(view, input)
+}
+
 // prepareContext attempts automatic compaction at most once for this view.
 // A pre-input preparation is reused for the first model call after persistence.
-func (a *Agent) prepareContext(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition) ([]deepseek.Message, error) {
+func (a *Agent) prepareContext(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition, extras ...requestExtras) ([]deepseek.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -324,14 +349,26 @@ func (a *Agent) prepareContext(ctx context.Context, input *deepseek.Message, def
 	if err != nil {
 		return nil, err
 	}
-	view = contextWithInput(view, input)
+	// Fail before spending a summary request when even the irreducible system,
+	// control, required references and input cannot fit. Do not truncate goals.
+	if len(extras) > 0 && a.Compaction.Auto && len(view) > 0 {
+		minimum := requestView(view[:1], input, extras)
+		budget, err := serializedBudget(minimum, defs)
+		if err != nil {
+			return nil, err
+		}
+		if !budget.atTarget(a.Compaction) || sizeCheck(minimum) != nil {
+			return nil, ErrContextLimit
+		}
+	}
+	view = requestView(view, input, extras)
 	budget, err := serializedBudget(view, defs)
 	if err != nil {
 		return nil, err
 	}
 	if budget.needsCompaction(a.Compaction) && len(a.Store.Pending()) == 0 {
 		var prepared []deepseek.Message
-		prepared, err = a.compact(ctx, input, defs)
+		prepared, err = a.compact(ctx, input, defs, extras...)
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}

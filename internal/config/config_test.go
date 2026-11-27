@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"flag"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,7 +15,7 @@ func TestParse(t *testing.T) {
 		return map[string]string{"DEEPSEEK_API_KEY": "test-secret", "DEEPSEEK_MODEL": "env-model", "DEEPSEEK_BASE_URL": "http://127.0.0.1:1234"}[k]
 	}
 	c, err := Parse([]string{"-workdir", dir, "-model", "flag-model"}, env)
-	if err != nil || c.Model != "flag-model" || c.MaxSteps != 20 || c.RequestTimeout != 120*time.Second {
+	if err != nil || c.Model != "flag-model" || c.Mode != "auto" || c.Yes || c.MaxSteps != 20 || c.RequestTimeout != 120*time.Second {
 		t.Fatalf("%+v %v", c, err)
 	}
 	for _, extra := range [][]string{{"-max-steps", "0"}, {"-bash-timeout", "301s"}, {"-base-url", "http://example.com"}, {"-workdir", "/nonexistent"}} {
@@ -24,6 +26,44 @@ func TestParse(t *testing.T) {
 	_, err = Parse([]string{"-workdir", dir}, func(string) string { return "" })
 	if err == nil || strings.Contains(err.Error(), "test-secret") {
 		t.Fatal(err)
+	}
+}
+
+func TestModeConfig(t *testing.T) {
+	dir := t.TempDir()
+	env := func(k string) string {
+		switch k {
+		case "DEEPSEEK_API_KEY":
+			return "fake"
+		case "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL":
+			return ""
+		default:
+			t.Fatalf("unexpected environment lookup: %s", k)
+			return ""
+		}
+	}
+	parse := func(extra ...string) (Config, error) {
+		return Parse(append([]string{"-workdir", dir}, extra...), env)
+	}
+	for _, mode := range []string{"auto", "plan", "execute"} {
+		for _, yes := range []bool{false, true} {
+			c, err := parse("-mode", mode, "-yes="+strconv.FormatBool(yes))
+			if err != nil || c.Mode != mode || c.Yes != yes || !c.AutoCompact || c.CompactTrigger != 786432 || c.CompactTarget != 524288 {
+				t.Fatalf("mode %s, yes %t: %+v, %v", mode, yes, c, err)
+			}
+		}
+	}
+	for _, mode := range []string{"", "unknown", "AUTO", "Plan", "EXECUTE", " auto", "plan ", "auto|plan|execute"} {
+		if _, err := parse("-mode=" + mode); err == nil || !strings.Contains(err.Error(), "mode must be auto, plan, or execute") {
+			t.Fatalf("invalid mode %q: %v", mode, err)
+		}
+	}
+	if _, err := parse("-mode"); err == nil {
+		t.Fatal("accepted missing mode argument")
+	}
+	c, err := parse("-h")
+	if !errors.Is(err, flag.ErrHelp) || c.Mode != "auto" || c.Yes {
+		t.Fatalf("help: %+v, %v", c, err)
 	}
 }
 

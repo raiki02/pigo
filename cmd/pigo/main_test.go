@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,14 +16,17 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"pigo/internal/agent"
 	"pigo/internal/deepseek"
 	"pigo/internal/session"
+	"pigo/internal/tools"
 )
 
 func TestCLIActualSessionProtection(t *testing.T) {
@@ -77,8 +81,8 @@ func TestCLIActualSessionProtection(t *testing.T) {
 						b, _ := json.Marshal(chunk)
 						fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
 					} else {
-						last := req.Messages[len(req.Messages)-1]
-						if last.Role != "tool" || last.ToolCallID != "w" || !strings.Contains(last.Content, "session file is protected") {
+						last := requestTool(req, "w")
+						if last == nil || !strings.Contains(last.Content, "session file is protected") {
 							t.Errorf("missing protected tool result: %+v", last)
 						}
 						stop(w)
@@ -101,6 +105,257 @@ func TestCLIActualSessionProtection(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCLICanonicalToolPlanDisplay(t *testing.T) {
+	for _, content := range []string{"", "这是不同的assistant content，不是待批方案"} {
+		t.Run(fmt.Sprintf("content=%t", content != ""), func(t *testing.T) {
+			dir := t.TempDir()
+			plan := "实际方案\n检查、实现、验证\n" + strings.Repeat("x", (32<<10)-len("实际方案\n检查、实现、验证\n尾部")) + "尾部"
+			argsJSON, _ := json.Marshal(map[string]string{"plan": plan})
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if content != "" {
+					b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]string{"content": content}}}})
+					fmt.Fprintf(w, "data: %s\n\n", b)
+				}
+				sendTool(w, "propose_plan", string(argsJSON))
+			}))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			code := run([]string{"-workdir", dir, "-prompt", "task", "-yes"},
+				strings.NewReader("/execute\n"), &out, &errout, envFor(srv.URL), nil)
+			display := errout.String()
+			start := strings.Index(display, "Canonical plan (")
+			end := strings.Index(display, "End canonical plan.")
+			hint := strings.Index(display, "Plan awaiting approval.")
+			if code != 0 || calls.Load() != 1 || start < 0 || end < start || hint < end ||
+				!strings.Contains(display[start:end], plan) || (content != "" && strings.Contains(display[start:end], content)) {
+				t.Fatal("canonical plan not fully displayed before approval", code, calls.Load())
+			}
+			s := openCLISession(t, dir, "")
+			if s.LatestWorkflow().Phase != session.PhaseAwaitingApproval || len(s.Load()) != 4 {
+				t.Fatal("display requested model or fabricated stop")
+			}
+		})
+	}
+}
+
+type planOrderedInput struct {
+	t       *testing.T
+	out     *planOutput
+	content string
+	read    atomic.Bool
+	input   *strings.Reader
+}
+
+type planOutput struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (w *planOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *planOutput) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+func (r *planOrderedInput) Read(p []byte) (int, error) {
+	if !r.read.Load() && !strings.Contains(r.out.String(), r.content+"\nEnd canonical plan.\nPlan awaiting approval.") {
+		r.t.Error("input read before complete recovered plan and approval notice")
+	}
+	r.read.Store(true)
+	return r.input.Read(p)
+}
+
+func TestCLIRecoveredPlanDisplayBeforeInputAndExecution(t *testing.T) {
+	for _, approve := range []bool{false, true} {
+		t.Run(fmt.Sprint(approve), func(t *testing.T) {
+			dir := t.TempDir()
+			path := seedAwaitingSession(t, dir)
+			var out bytes.Buffer
+			var errout planOutput
+			input := &planOrderedInput{t: t, out: &errout, content: "original plan", input: strings.NewReader("/exit\n")}
+			if approve {
+				input.input = strings.NewReader("/execute\n/exit\n")
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if !input.read.Load() {
+					t.Error("execution requested before displayed-plan input")
+				}
+				stop(w)
+			}))
+			defer srv.Close()
+			code := run([]string{"-workdir", dir, "-session", path, "-yes", "-auto-compact=false"},
+				input, &out, &errout, envFor(srv.URL), nil)
+			want := int32(0)
+			if approve {
+				want = 1
+			}
+			if code != 0 || calls.Load() != want {
+				t.Fatal(code, calls.Load(), errout.String())
+			}
+		})
+	}
+}
+
+type failingPlanLog struct {
+	agent.Log
+	err error
+}
+
+func (s failingPlanLog) PlanText(session.PlanReference) (string, error) {
+	return "", s.err
+}
+
+type displayCountingModel struct{ requests int }
+
+func (m *displayCountingModel) Stream(context.Context, []deepseek.Message, []deepseek.ToolDefinition, func(string)) (deepseek.Response, error) {
+	m.requests++
+	return deepseek.Response{}, errors.New("unexpected request")
+}
+
+type planFailWriter struct{}
+
+func (planFailWriter) Write([]byte) (int, error) {
+	return 0, errors.New("PRIVATE output failure")
+}
+
+func TestCLIPlanDisplayOutputFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := seedAwaitingSession(t, dir)
+	s := openCLISession(t, dir, path)
+	registry, err := tools.New(dir, time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &displayCountingModel{}
+	a := &agent.Agent{Store: s, Tools: registry, Model: model}
+	registry.SetBusinessAllowed(true)
+	if err := displayAwaitingPlan(a, planFailWriter{}); !errors.Is(err, errInvalidPlan) ||
+		err.Error() != errInvalidPlan.Error() || model.requests != 0 {
+		t.Fatal("failed display must not allow blind approval or leak writer error", err)
+	}
+}
+
+func TestCLIPlanReadFailureLocksDisplayAndExecution(t *testing.T) {
+	dir := t.TempDir()
+	path := seedAwaitingSession(t, dir)
+	s := openCLISession(t, dir, path)
+	registry, err := tools.New(dir, time.Second, func(context.Context, deepseek.ToolCall) bool {
+		t.Error("locked tool requested authorization")
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &displayCountingModel{}
+	a := &agent.Agent{Store: failingPlanLog{Log: s, err: errors.New("PRIVATE arbitrary plan error \x1b[2J")}, Tools: registry, Model: model}
+	for _, execute := range []bool{false, true} {
+		registry.SetBusinessAllowed(true)
+		var out bytes.Buffer
+		var got error
+		if execute {
+			got = executePlan(context.Background(), a)
+		} else {
+			got = displayAwaitingPlan(a, &out)
+		}
+		if !errors.Is(got, errInvalidPlan) || got.Error() != errInvalidPlan.Error() ||
+			turnStopReason(fmt.Errorf("PRIVATE: %w", got)) != errInvalidPlan.Error() ||
+			out.Len() != 0 || model.requests != 0 || s.LatestWorkflow().Phase != session.PhaseAwaitingApproval {
+			t.Fatal("invalid plan leaked or advanced approval", got, out.String(), model.requests)
+		}
+		result := registry.Execute(context.Background(), deepseek.ToolCall{ID: "write", Type: "function",
+			Function: deepseek.FunctionCall{Name: "write", Arguments: `{"path":"blocked","content":"bad"}`}})
+		if !strings.Contains(result, "error") {
+			t.Fatal("business tool gate open", result)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "blocked")); !os.IsNotExist(err) {
+			t.Fatal("invalid plan allowed side effects", err)
+		}
+	}
+}
+
+func TestCLIPlanTerminalSafetyAndNoTruncation(t *testing.T) {
+	text := "正常中文\n下一行\t\r\b\x00\x1b[2J\x7f\u0085\u009b31m\u202e伪装\u2066" + `\u001b` +
+		strings.Repeat("正文", (deepseek.MaxResponse-256)/len("正文")) + "完整尾部"
+	safe := terminalPlanText(text)
+	if !strings.HasPrefix(safe, "正常中文\n下一行") || !strings.HasSuffix(safe, "完整尾部") ||
+		!strings.Contains(safe, `\u0009\u000d\u0008\u0000\u001b[2J\u007f\u0085\u009b31m\u202e伪装\u2066\\u001b`) {
+		t.Fatal("unsafe, unreadable or truncated plan")
+	}
+	for _, r := range safe {
+		if r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+			t.Fatalf("terminal control survived: %U", r)
+		}
+	}
+}
+
+func TestCLIControlPlanDisplay(t *testing.T) {
+	for _, tool := range []bool{false, true} {
+		t.Run(fmt.Sprint(tool), func(t *testing.T) {
+			dir := t.TempDir()
+			plan := "中文方案\n下一行\x1b[2J\r伪装\u009b0m\u202e" + `\u001b` + "\n尾部"
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tool {
+					args, _ := json.Marshal(map[string]string{"plan": plan})
+					sendTool(w, "propose_plan", string(args))
+				} else {
+					b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+						"delta": map[string]string{"content": plan}, "finish_reason": "stop",
+					}}})
+					fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+				}
+			}))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			if code := run([]string{"-workdir", dir, "-mode", "plan", "-prompt", "task"},
+				strings.NewReader(""), &out, &errout, envFor(srv.URL), nil); code != 0 || calls.Load() != 1 {
+				t.Fatal(code, calls.Load(), errout.String())
+			}
+			if !strings.Contains(errout.String(), terminalPlanText(plan)+"\nEnd canonical plan.") {
+				t.Fatal("canonical control plan not safely shown", errout.String())
+			}
+			for _, text := range []string{out.String(), errout.String()} {
+				for _, r := range text {
+					if r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+						t.Fatalf("CLI emitted terminal control %U", r)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCLIRecoveredLargeStopPlanNotTruncated(t *testing.T) {
+	dir := t.TempDir()
+	plan := "多行中文\n" + strings.Repeat("正文\n", (deepseek.MaxResponse-256)/len("正文\n")) + "完整尾部"
+	path := seedAwaitingPlan(t, dir, false, plan)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		stop(w)
+	}))
+	defer srv.Close()
+	var out, errout bytes.Buffer
+	if code := run([]string{"-workdir", dir, "-session", path, "-yes"},
+		strings.NewReader("/exit\n"), &out, &errout, envFor(srv.URL), nil); code != 0 || calls.Load() != 0 {
+		t.Fatal(code, calls.Load())
+	}
+	if !strings.Contains(errout.String(), plan+"\nEnd canonical plan.\nPlan awaiting approval.") {
+		t.Fatal("large assistant_stop plan silently truncated before approval")
 	}
 }
 
@@ -376,9 +631,7 @@ func TestCLICompactionConfigAndSinglePrompt(t *testing.T) {
 					return
 				}
 				turns.Add(1)
-				if !reflect.DeepEqual(req.Messages[0], history[0]) {
-					t.Error("system snapshot changed")
-				}
+				checkRequestSystem(t, req.Messages[0], history[0], "auto_active")
 				if mode == "auto prompt" || mode == "defaults" {
 					if !strings.Contains(req.Messages[1].Content, privateSummary) {
 						t.Error("normal request did not use checkpoint")
@@ -405,7 +658,11 @@ func TestCLICompactionConfigAndSinglePrompt(t *testing.T) {
 				args = append(args, "-prompt", "next")
 			}
 			var out, errout bytes.Buffer
-			if code := run(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil); code != 0 {
+			wantCode := 0
+			if mode == "small target" {
+				wantCode = 1
+			}
+			if code := run(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil); code != wantCode {
 				t.Fatal(code, errout.String())
 			}
 			checkPrivateOutput(t, &out, &errout)
@@ -423,8 +680,17 @@ func TestCLICompactionConfigAndSinglePrompt(t *testing.T) {
 					!strings.Contains(errout.String(), "no-op") || strings.Contains(errout.String(), "Allow ") {
 					t.Fatal("manual command changed history/authorization", errout.String())
 				}
+			} else if mode == "small target" {
+				// Even the original system + dynamic defs/control + input exceeds
+				// target=1. Fail before model/summary requests or user/workflow Sync.
+				if turns.Load() != 0 || !reflect.DeepEqual(s.Load(), history) || s.LatestWorkflow() != nil {
+					t.Fatal("irreducible workflow budget did not stop before persistence")
+				}
 			} else if turns.Load() != 1 || len(s.Load()) != len(history)+2 {
 				t.Fatal("single prompt did not complete exactly one turn")
+			}
+			if !reflect.DeepEqual(s.Load()[0], history[0]) {
+				t.Fatal("temporary control changed persisted system")
 			}
 			if mode == "auto prompt" && summaries.Load() != 1 {
 				t.Fatal("auto did not summarize exactly once", summaries.Load())
@@ -439,7 +705,8 @@ func TestCLICompactionConfigAndSinglePrompt(t *testing.T) {
 					}
 				}
 			}
-			if mode == "small target" && (summaries.Load() != 0 || !strings.Contains(errout.String(), "[compact failure]")) {
+			if mode == "small target" && (summaries.Load() != 0 || !strings.Contains(errout.String(), agent.ErrContextLimit.Error()) ||
+				strings.Contains(errout.String(), "[compact begin]")) {
 				t.Fatal("target not propagated", errout.String())
 			}
 		})
@@ -463,7 +730,8 @@ func TestCLIManualSummaryFailureKeepsAuthorization(t *testing.T) {
 		} else if turns.Add(1) == 1 {
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"file\\\",\\\"content\\\":\\\"ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 		} else {
-			if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "denied") {
+			result := requestTool(req, "w")
+			if result == nil || !strings.Contains(result.Content, "denied") {
 				t.Error("manual command changed tool authorization")
 			}
 			stop(w)
@@ -515,7 +783,8 @@ func TestCLIAutoSummaryHTTPFailure(t *testing.T) {
 					fmt.Fprint(w, privateSummary)
 				} else {
 					turns.Add(1)
-					if !reflect.DeepEqual(req.Messages[:len(history)], history) {
+					checkRequestSystem(t, req.Messages[0], history[0], "auto_active")
+					if !reflect.DeepEqual(req.Messages[1:len(history)], history[1:]) {
 						t.Error("fallback did not preserve original view")
 					}
 					stop(w)
@@ -632,7 +901,7 @@ func TestSignalStateActiveAndIdle(t *testing.T) {
 func TestCLIPersistenceFailure(t *testing.T) {
 	mode := os.Getenv("PIGO_TEST_DISKFAIL")
 	if mode == "" {
-		for _, mode := range []string{"manual", "auto", "turn"} {
+		for _, mode := range []string{"manual", "auto", "turn", "mode", "plan", "execute"} {
 			t.Run(mode, func(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestCLIPersistenceFailure$", "-test.count=1")
 				cmd.Env = append(os.Environ(), "PIGO_TEST_DISKFAIL="+mode)
@@ -645,6 +914,16 @@ func TestCLIPersistenceFailure(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path, history := seedCompactSession(t, dir, 18000)
+	control := mode == "mode" || mode == "plan" || mode == "execute"
+	if control {
+		path = seedAwaitingSession(t, dir)
+		s, err := session.Open(path, dir, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		history = s.Load()
+		s.Close()
+	}
 	var originalLimit syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &originalLimit); err != nil {
 		t.Fatal(err)
@@ -652,6 +931,17 @@ func TestCLIPersistenceFailure(t *testing.T) {
 	signal.Ignore(syscall.SIGXFSZ)
 	defer signal.Reset(syscall.SIGXFSZ)
 	defer syscall.Setrlimit(syscall.RLIMIT_FSIZE, &originalLimit)
+	if control {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit := originalLimit
+		limit.Cur = uint64(st.Size())
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req deepseek.Request
@@ -686,10 +976,19 @@ func TestCLIPersistenceFailure(t *testing.T) {
 		input = "/compact\nmust not run\n/exit\n"
 	} else if mode == "turn" {
 		args = append(args, "-auto-compact=false")
+	} else if control {
+		input = "/" + mode + "\nmust not run\n/exit\n"
+		if mode == "mode" {
+			input = "/mode execute\nmust not run\n/exit\n"
+		}
 	}
 	var out, errout bytes.Buffer
+	wantCalls := int32(1)
+	if control {
+		wantCalls = 0
+	}
 	if code := run(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil); code != 1 ||
-		calls.Load() != 1 || !strings.Contains(errout.String(), "session persistence failed") {
+		calls.Load() != wantCalls || !strings.Contains(errout.String(), "session persistence failed") {
 		t.Fatal(code, calls.Load(), errout.String())
 	}
 	checkPrivateOutput(t, &out, &errout)
@@ -704,5 +1003,452 @@ func TestCLIPersistenceFailure(t *testing.T) {
 	}
 	if s.LatestCompaction() != nil || len(s.Load()) != wantMessages {
 		t.Fatal("disk failure changed checkpoint or allowed subsequent input")
+	}
+	if control && s.LatestWorkflow().Phase != session.PhaseAwaitingApproval {
+		t.Fatal("failed cancellation/approval published workflow", s.LatestWorkflow())
+	}
+}
+
+func requestTool(req deepseek.Request, id string) *deepseek.Message {
+	for i := range req.Messages {
+		if req.Messages[i].Role == "tool" && req.Messages[i].ToolCallID == id {
+			return &req.Messages[i]
+		}
+	}
+	return nil
+}
+
+func checkRequestSystem(t *testing.T, got, original deepseek.Message, phase string) {
+	t.Helper()
+	// Only the program-generated suffix may differ; do not discard differences
+	// elsewhere in the snapshot or accept a lost workflow control.
+	prefix := original.Content + "\n\nTrusted current workflow control: "
+	if !strings.HasPrefix(got.Content, prefix) || !strings.Contains(got.Content[len(original.Content):], "phase="+phase+",") {
+		t.Errorf("invalid request-local control: %+v", got)
+	}
+	got.Content = original.Content
+	if !reflect.DeepEqual(got, original) {
+		t.Error("request changed system fields")
+	}
+}
+
+func sendTool(w http.ResponseWriter, name, args string) {
+	chunk := map[string]any{"choices": []any{map[string]any{
+		"delta": map[string]any{"tool_calls": []any{map[string]any{
+			"index": 0, "id": "w", "type": "function",
+			"function": deepseek.FunctionCall{Name: name, Arguments: args},
+		}}}, "finish_reason": "tool_calls",
+	}}}
+	b, _ := json.Marshal(chunk)
+	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+}
+
+func openCLISession(t *testing.T, dir, path string) *session.Store {
+	t.Helper()
+	if path == "" {
+		paths, err := filepath.Glob(filepath.Join(dir, ".pigo/sessions/*.jsonl"))
+		if err != nil || len(paths) != 1 {
+			t.Fatal(paths, err)
+		}
+		path = paths[0]
+	}
+	s, err := session.Open(path, dir, "m")
+	if err != nil {
+		t.Fatal("session damaged or lock leaked", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// A complete, already-synced plan, independent of a CLI/model request.
+func seedAwaitingSession(t *testing.T, dir string) string {
+	return seedAwaitingWithHistory(t, dir, false)
+}
+
+func seedAwaitingWithHistory(t *testing.T, dir string, history bool) string {
+	return seedAwaitingPlan(t, dir, history, "original plan")
+}
+
+func seedAwaitingPlan(t *testing.T, dir string, history bool, plan string) string {
+	t.Helper()
+	s := openSeedStore(t, dir)
+	defer s.Close()
+	messages := []deepseek.Message{{Role: "system", Content: "fixture system"}}
+	if history {
+		messages = append(messages, deepseek.Message{Role: "user", Content: strings.Repeat("old question", 2000)},
+			deepseek.Message{Role: "assistant", Content: strings.Repeat("old answer", 2000)})
+	}
+	userIndex := len(messages)
+	messages = append(messages, deepseek.Message{Role: "user", Content: "original goal"})
+	for _, m := range messages {
+		if err := s.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := session.Workflow{Version: 1, TaskID: 1, Mode: session.ModePlan, Phase: session.PhasePlanning, UserMessage: userIndex}
+	if err := s.AppendWorkflow(w); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(deepseek.Message{Role: "assistant", Content: plan}); err != nil {
+		t.Fatal(err)
+	}
+	w.Phase, w.Plan = session.PhaseAwaitingApproval, &session.PlanReference{Kind: "assistant_stop", AssistantMessage: userIndex + 1}
+	if err := s.AppendWorkflow(w); err != nil {
+		t.Fatal(err)
+	}
+	return s.Path
+}
+
+func openSeedStore(t *testing.T, dir string) *session.Store {
+	t.Helper()
+	s, err := session.Open(filepath.Join(dir, "await.jsonl"), dir, "fixture-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestCLIModeCommandsNoRequests(t *testing.T) {
+	for _, mode := range []string{"auto", "plan", "execute"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); stop(w) }))
+			defer srv.Close()
+			input := "/mode\n/mode invalid\n/mode auto extra\n/plan extra\n/execute extra\n/help extra\n/compact extra\n/exit extra\n/model\n/mode\n/mode plan\n/mode\n/plan\n/mode execute\n/mode\n/execute\n/help\n/exit\n"
+			var out, errout bytes.Buffer
+			code := run([]string{"-workdir", dir, "-mode", mode}, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+			if code != 0 || calls.Load() != 0 || strings.Count(out.String(), "mode="+mode+" phase=ready") < 2 ||
+				!strings.Contains(out.String(), "mode=plan phase=ready") ||
+				!strings.Contains(out.String(), "mode=execute phase=ready") ||
+				!strings.Contains(errout.String(), "no current plan awaiting approval") {
+				t.Fatal(code, calls.Load(), out.String(), errout.String())
+			}
+			s := openCLISession(t, dir, "")
+			if len(s.Load()) != 1 || s.LatestWorkflow() != nil {
+				t.Fatal("control commands written as tasks", s.Load(), s.LatestWorkflow())
+			}
+			for _, text := range []string{"default auto", "does not guarantee", "/execute", "-yes", "-session"} {
+				if !strings.Contains(out.String(), text) {
+					t.Fatal("missing mode help", text)
+				}
+			}
+		})
+	}
+}
+
+func TestCLISingleModesAndPlanGate(t *testing.T) {
+	for _, mode := range []string{"auto", "plan", "execute"} {
+		for _, proposal := range []bool{false, true} {
+			if mode == "execute" && proposal {
+				continue
+			}
+			for _, yes := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/proposal=%t/yes=%t", mode, proposal, yes), func(t *testing.T) {
+					dir := t.TempDir()
+					var calls atomic.Int32
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						var req deepseek.Request
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							t.Error(err)
+						}
+						n := calls.Add(1)
+						want := []string{"read", "write", "edit", "bash"}
+						if mode == "auto" {
+							want = append(want, "propose_plan")
+						} else if mode == "plan" {
+							want = []string{"read", "propose_plan"}
+						}
+						var names []string
+						for _, d := range req.Tools {
+							names = append(names, d.Function.Name)
+						}
+						if !reflect.DeepEqual(names, want) {
+							t.Error("wrong dynamic definitions", names, want)
+						}
+						if n == 1 && proposal {
+							sendTool(w, "propose_plan", `{"plan":"inspect, implement, verify"}`)
+						} else if n == 1 && mode != "plan" {
+							sendTool(w, "write", `{"path":"file","content":"ok"}`)
+						} else {
+							if mode != "plan" {
+								result := requestTool(req, "w")
+								if result == nil || (!yes && !strings.Contains(result.Content, "denied")) {
+									t.Error("missing ordinary authorization result", result)
+								}
+							}
+							stop(w)
+						}
+					}))
+					defer srv.Close()
+					args := []string{"-workdir", dir, "-prompt", "task", "-mode", mode}
+					if yes {
+						args = append(args, "-yes")
+					}
+					var out, errout bytes.Buffer
+					code := run(args, strings.NewReader("/execute\n"), &out, &errout, envFor(srv.URL), nil)
+					await := proposal || mode == "plan"
+					wantCalls := int32(2)
+					if await {
+						wantCalls = 1
+					}
+					if code != 0 || calls.Load() != wantCalls {
+						t.Fatal(code, calls.Load(), errout.String())
+					}
+					s := openCLISession(t, dir, "")
+					w := s.LatestWorkflow()
+					if w == nil || w.Mode != session.Mode(mode) || (w.Phase == session.PhaseAwaitingApproval) != await || len(s.Pending()) != 0 {
+						t.Fatal("unexpected persisted state", w)
+					}
+					realPath, pathErr := filepath.EvalSymlinks(s.Path)
+					if pathErr != nil {
+						t.Fatal(pathErr)
+					}
+					if await && (!strings.Contains(errout.String(), fmt.Sprintf("-session %q", realPath)) ||
+						!strings.Contains(errout.String(), "/execute")) {
+						t.Fatal("missing recovery hint", errout.String())
+					}
+					_, err := os.Stat(filepath.Join(dir, "file"))
+					if (err == nil) != (yes && !await) {
+						t.Fatal("plan gate or ordinary authorization bypassed", err)
+					}
+					if proposal && (len(s.Load()) != 4 || s.Load()[3].Role != "tool") {
+						t.Fatal("proposal fabricated stop or extra turn", s.Load())
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCLIRecoveredApprovalAndNextTaskPreference(t *testing.T) {
+	for _, mode := range []string{"auto", "plan", "execute"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			path := seedAwaitingWithHistory(t, dir, true)
+			var executions, next, summaries atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req deepseek.Request
+				json.NewDecoder(r.Body).Decode(&req)
+				if len(req.Tools) == 0 {
+					summaries.Add(1)
+					summaryStop(w)
+				} else if strings.Contains(req.Messages[0].Content, "phase=executing,") {
+					executions.Add(1)
+					if !strings.Contains(req.Messages[len(req.Messages)-1].Content, `"task":"original goal"`) ||
+						!strings.Contains(req.Messages[len(req.Messages)-1].Content, `"plan":"original plan"`) {
+						t.Error("approval lost original goal/plan after compact")
+					}
+					if executions.Load() == 1 {
+						sendTool(w, "write", `{"path":"approved","content":"ok"}`)
+					} else {
+						stop(w)
+					}
+				} else {
+					next.Add(1)
+					phase := map[string]string{"auto": "auto_active", "plan": "planning", "execute": "direct_executing"}[mode]
+					if !strings.Contains(req.Messages[0].Content, "task_id=2, phase="+phase+",") {
+						t.Error("next task inherited approval", req.Messages[0].Content)
+					}
+					stop(w)
+				}
+			}))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			input := "/mode\n/mode bad\n/execute extra\n/plan extra\n/compact\n/mode\n/execute\n/mode\n/execute\nnext task\n/mode\n/exit\n"
+			code := run([]string{"-workdir", dir, "-session", path, "-mode", mode, "-yes", "-auto-compact=false"},
+				strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+			if code != 0 || executions.Load() != 2 || summaries.Load() != 1 || next.Load() != 1 ||
+				strings.Count(out.String(), "mode="+mode+" phase=awaiting_approval") < 2 ||
+				!strings.Contains(out.String(), "mode="+mode+" phase=finished") ||
+				!strings.Contains(errout.String(), "no current plan awaiting approval") {
+				t.Fatal(code, out.String(), errout.String(), executions.Load(), next.Load())
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, "approved")); err != nil || string(b) != "ok" {
+				t.Fatal("approved task not executed", err)
+			}
+			s := openCLISession(t, dir, path)
+			users := 0
+			for _, m := range s.Load() {
+				if m.Role == "user" {
+					users++
+				}
+			}
+			w := s.LatestWorkflow()
+			if users != 3 || w.TaskID != 2 || w.Mode != session.Mode(mode) || s.LatestCompaction() == nil {
+				t.Fatal("approval created user task or changed preference", users, w)
+			}
+		})
+	}
+}
+
+func TestCLISettingAndNewInputInvalidateAwait(t *testing.T) {
+	for _, command := range []string{"/mode plan", "/mode auto", "/mode execute", "/plan", "replacement"} {
+		t.Run(command, func(t *testing.T) {
+			dir := t.TempDir()
+			path := seedAwaitingSession(t, dir)
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); stop(w) }))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			input := command + "\n/execute\n/exit\n"
+			if command == "replacement" {
+				input = command + "\n/exit\n"
+			}
+			code := run([]string{"-workdir", dir, "-session", path, "-mode", "plan"}, strings.NewReader(input),
+				&out, &errout, envFor(srv.URL), nil)
+			wantCalls := int32(0)
+			if command == "replacement" {
+				wantCalls = 1
+			}
+			if code != 0 || calls.Load() != wantCalls {
+				t.Fatal(code, calls.Load(), errout.String())
+			}
+			s := openCLISession(t, dir, path)
+			w := s.LatestWorkflow()
+			if command == "replacement" {
+				if w.TaskID != 2 || w.Phase != session.PhaseAwaitingApproval || w.UserMessage != 3 {
+					t.Fatal("new task did not replace old approval", w)
+				}
+			} else if w.TaskID != 1 || w.Phase != session.PhaseCanceled || len(s.Load()) != 3 {
+				t.Fatal("setting did not durably cancel awaiting plan", w)
+			}
+			if command != "replacement" && !strings.Contains(errout.String(), "no current plan awaiting approval") {
+				t.Fatal("canceled plan still approvable", errout.String())
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || !bytes.Contains(raw, []byte(`"phase":"canceled"`)) {
+				t.Fatal("missing synced cancellation", err)
+			}
+		})
+	}
+}
+
+func TestCLIApprovalSignals(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			path := seedAwaitingSession(t, dir)
+			started := make(chan struct{})
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				calls.Add(1)
+				close(started)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(time.Second):
+				}
+			}))
+			defer srv.Close()
+			signals := make(chan os.Signal, 1)
+			go func() { <-started; signals <- sig }()
+			var out, errout bytes.Buffer
+			code := run([]string{"-workdir", dir, "-session", path}, strings.NewReader("/execute\n/mode\n/execute\n/exit\n"),
+				&out, &errout, envFor(srv.URL), signals)
+			if code != 0 || calls.Load() != 1 || !strings.Contains(errout.String(), "canceled") {
+				t.Fatal(code, calls.Load(), errout.String())
+			}
+			s := openCLISession(t, dir, path)
+			if s.LatestWorkflow().Phase != session.PhaseCanceled || len(s.Load()) != 3 {
+				t.Fatal("approval ignored active signal context", s.LatestWorkflow())
+			}
+			if sig == os.Interrupt && !strings.Contains(out.String(), "phase=canceled") {
+				t.Fatal("interrupt exited rather than returning to idle")
+			}
+		})
+	}
+}
+
+func TestCLIHookErrorClassification(t *testing.T) {
+	private := errors.New("PRIVATE callback body and event contents")
+	for _, cause := range []error{private, errors.Join(private, context.Canceled), errors.Join(private, context.DeadlineExceeded)} {
+		err := fmt.Errorf("wrapped: %w", errors.Join(agent.ErrHook, cause))
+		if got := turnStopReason(err); got != "turn stopped hook failed" || strings.Contains(got, "PRIVATE") {
+			t.Fatal("hook callback text leaked", got)
+		}
+		if got := compactionStopReason(err); got != "turn stopped hook failed" {
+			t.Fatal("hook classification lost", got)
+		}
+	}
+	if got := turnStopReason(errors.Join(agent.ErrHook, private, agent.ErrSessionPersistence)); got != "session persistence failed; exiting" {
+		t.Fatal("disk failure must take precedence", got)
+	}
+}
+
+func TestCLIPlanRejectsBusinessToolsWithYes(t *testing.T) {
+	for _, name := range []string{"write", "edit", "bash"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				args := map[string]string{
+					"write": `{"path":"file","content":"bad"}`,
+					"edit":  `{"path":"file","old_text":"old","new_text":"bad"}`,
+					"bash":  `{"command":"touch file"}`,
+				}[name]
+				sendTool(w, name, args)
+			}))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			code := run([]string{"-workdir", dir, "-prompt", "task", "-mode", "plan", "-yes"},
+				strings.NewReader(""), &out, &errout, envFor(srv.URL), nil)
+			if code != 1 || calls.Load() != 1 || strings.Contains(errout.String(), "Allow ") ||
+				strings.Contains(errout.String(), "Plan awaiting approval") {
+				t.Fatal("invalid planning response accepted", code, errout.String())
+			}
+			if _, err := os.Stat(filepath.Join(dir, "file")); !os.IsNotExist(err) {
+				t.Fatal("business tool bypassed plan gate", err)
+			}
+			s := openCLISession(t, dir, "")
+			if s.LatestWorkflow().Phase != session.PhaseFailed || len(s.Load()) != 2 || len(s.Pending()) != 0 {
+				t.Fatal("invalid response created plan or tool messages", s.LatestWorkflow())
+			}
+		})
+	}
+}
+
+func TestCLIRecoveredYesDoesNotApproveAndApprovalStillAuthorizes(t *testing.T) {
+	for _, approve := range []bool{false, true} {
+		dir := t.TempDir()
+		path := seedAwaitingSession(t, dir)
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req deepseek.Request
+			json.NewDecoder(r.Body).Decode(&req)
+			if calls.Add(1) == 1 {
+				sendTool(w, "write", `{"path":"file","content":"ok"}`)
+			} else {
+				result := requestTool(req, "w")
+				if result == nil || !strings.Contains(result.Content, "denied") {
+					t.Error("plan approval bypassed ordinary authorization", result)
+				}
+				stop(w)
+			}
+		}))
+		args, input := []string{"-workdir", dir, "-session", path}, "/mode\n/exit\n"
+		if approve {
+			input = "/execute\nn\n/exit\n"
+		} else {
+			args = append(args, "-yes", "-mode", "execute")
+		}
+		var out, errout bytes.Buffer
+		code := run(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+		srv.Close()
+		wantCalls, phase := int32(0), session.PhaseAwaitingApproval
+		if approve {
+			wantCalls, phase = 2, session.PhaseFinished
+		}
+		if code != 0 || calls.Load() != wantCalls {
+			t.Fatal(code, calls.Load(), errout.String())
+		}
+		if _, err := os.Stat(filepath.Join(dir, "file")); !os.IsNotExist(err) {
+			t.Fatal("authorization bypassed", err)
+		}
+		s := openCLISession(t, dir, path)
+		if s.LatestWorkflow().TaskID != 1 || s.LatestWorkflow().Mode != session.ModePlan || s.LatestWorkflow().Phase != phase {
+			t.Fatal("recovered snapshot changed", s.LatestWorkflow())
+		}
 	}
 }

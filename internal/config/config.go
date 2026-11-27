@@ -15,6 +15,7 @@ import (
 
 type Config struct {
 	Workdir, Prompt, Session, Model, BaseURL string
+	Mode                                     string
 	APIKey                                   string `json:"-"`
 	Yes                                      bool
 	MaxSteps                                 int
@@ -37,6 +38,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	f.StringVar(&c.Workdir, "workdir", ".", "project directory")
 	f.StringVar(&c.Prompt, "prompt", "", "single prompt")
 	f.StringVar(&c.Session, "session", "", "resume JSONL session")
+	f.StringVar(&c.Mode, "mode", "auto", "session mode: auto|plan|execute (not tool authorization)")
 	f.StringVar(&c.Model, "model", env("DEEPSEEK_MODEL", "deepseek-flash"), "model")
 	f.StringVar(&c.BaseURL, "base-url", env("DEEPSEEK_BASE_URL", "https://api.deepseek.com"), "API base URL")
 	f.BoolVar(&c.Yes, "yes", false, "authorize side effects")
@@ -51,6 +53,11 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	if f.NArg() != 0 {
 		return c, errors.New("unexpected positional arguments")
+	}
+	switch c.Mode {
+	case "auto", "plan", "execute":
+	default:
+		return c, errors.New("mode must be auto, plan, or execute")
 	}
 	if c.MaxSteps <= 0 || c.RequestTimeout <= 0 || c.BashTimeout <= 0 || c.BashTimeout > 300*time.Second {
 		return c, errors.New("invalid limits or timeout (bash maximum 300s)")

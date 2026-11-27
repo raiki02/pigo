@@ -668,3 +668,626 @@ func TestInvalidRecordsAndWriteFailure(t *testing.T) {
 		t.Fatal("version")
 	}
 }
+
+func workflowStart(t *testing.T, s *Store, mode Mode) Workflow {
+	t.Helper()
+	if s.LatestWorkflow() != nil {
+		t.Fatal("expected ready legacy/new store")
+	}
+	appendTestMessages(t, s, deepseek.Message{Role: "system", Content: "rules"}, deepseek.Message{Role: "user", Content: "task"})
+	w := Workflow{Version: 1, TaskID: 1, Mode: mode, Phase: initialPhase(mode), UserMessage: 1}
+	if err := s.AppendWorkflow(w); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func workflowProposal(t *testing.T, s *Store, stop bool) *PlanReference {
+	t.Helper()
+	i := len(s.Load())
+	p := &PlanReference{Kind: "assistant_stop", AssistantMessage: i}
+	if stop {
+		appendTestMessages(t, s, deepseek.Message{Role: "assistant", Content: "  方案\n中文 "})
+	} else {
+		j := i + 1
+		p.Kind, p.ToolCallID, p.ToolMessage = "propose_plan", "same_id", &j
+		appendTestMessages(t, s,
+			deepseek.Message{Role: "assistant", Content: "not the plan", ToolCalls: []deepseek.ToolCall{{ID: p.ToolCallID, Type: "function", Function: deepseek.FunctionCall{Name: "propose_plan", Arguments: `{"plan":"  方案\n中文 "}`}}}},
+			deepseek.Message{Role: "tool", ToolCallID: p.ToolCallID, Content: `{"status":"plan_received"}`})
+	}
+	return p
+}
+
+func TestWorkflowFinishedRequiresPostApprovalResponse(t *testing.T) {
+	s, dir := openCompactionTestStore(t)
+	w := workflowStart(t, s, ModePlan)
+	w.Plan = workflowProposal(t, s, true)
+	w.Phase = PhaseAwaitingApproval
+	if err := s.AppendWorkflow(w); err != nil {
+		t.Fatal(err)
+	}
+	w.Phase = PhaseExecuting
+	if err := s.AppendWorkflow(w); err != nil {
+		t.Fatal(err)
+	}
+	// Reopening must retain the approval's response boundary as well.
+	path := s.Path
+	s.Close()
+	s, err := Open(path, dir, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	w.Phase = PhaseFinished
+	if err := s.AppendWorkflow(w); err == nil {
+		t.Fatal("finished reused the pre-approval plan assistant")
+	}
+	appendTestMessages(t, s, deepseek.Message{Role: "assistant", Content: "verified"})
+	if err := s.AppendWorkflow(w); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowRoundTripAndSnapshots(t *testing.T) {
+	for _, mode := range []Mode{ModeAuto, ModePlan, ModeExecute} {
+		for _, stop := range []bool{false, true} {
+			if stop && mode != ModePlan {
+				continue
+			}
+			t.Run(string(mode)+"/"+map[bool]string{true: "stop", false: "tool"}[stop], func(t *testing.T) {
+				s, dir := openCompactionTestStore(t)
+				w := workflowStart(t, s, mode)
+				if mode != ModeExecute {
+					w.Plan = workflowProposal(t, s, stop)
+					w.Phase = PhaseAwaitingApproval
+					if err := s.AppendWorkflow(w); err != nil {
+						t.Fatal(err)
+					}
+					want := cloneWorkflow(&w)
+					// Both nested pointer levels must be independent.
+					w.Plan.Kind = "mutated"
+					if w.Plan.ToolMessage != nil {
+						*w.Plan.ToolMessage = 999
+					}
+					copy := s.LatestWorkflow()
+					copy.Plan.AssistantMessage = 999
+					if copy.Plan.ToolMessage != nil {
+						*copy.Plan.ToolMessage = 999
+					}
+					if !reflect.DeepEqual(s.LatestWorkflow(), want) {
+						t.Fatal("workflow snapshot aliases caller/store")
+					}
+					w = *want
+					text, err := s.PlanText(*w.Plan)
+					if err != nil || text != "  方案\n中文 " {
+						t.Fatalf("plan body: %q %v", text, err)
+					}
+					w.Phase = PhaseExecuting
+					if err := s.AppendWorkflow(w); err != nil {
+						t.Fatal(err)
+					}
+					// Recovery is permitted, but Open must not do it itself.
+					path := s.Path
+					s.Close()
+					s, err = Open(path, dir, "other")
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+					if s.LatestWorkflow().Phase != PhaseExecuting {
+						t.Fatal("Open synthesized a recovery transition")
+					}
+					w.Phase = PhaseAwaitingApproval
+					if err := s.AppendWorkflow(w); err != nil {
+						t.Fatal(err)
+					}
+					w.Phase = PhaseExecuting
+					if err := s.AppendWorkflow(w); err != nil {
+						t.Fatal(err)
+					}
+				}
+				appendTestMessages(t, s, deepseek.Message{Role: "assistant", Content: "done"})
+				w.Phase = PhaseFinished
+				if err := s.AppendWorkflow(w); err != nil {
+					t.Fatal(err)
+				}
+				history := s.Load()
+				if err := s.AppendCompaction(Compaction{1, len(history), "summary mentioning approval"}); err != nil {
+					t.Fatal(err)
+				}
+				appendTestMessages(t, s, deepseek.Message{Role: "user", Content: "new task"})
+				next := Workflow{Version: 1, TaskID: 2, Mode: ModePlan, Phase: PhasePlanning, UserMessage: len(history)}
+				if err := s.AppendWorkflow(next); err != nil {
+					t.Fatal(err)
+				}
+				next.Phase = PhaseCanceled
+				if err := s.AppendWorkflow(next); err != nil {
+					t.Fatal(err)
+				}
+				history = s.Load()
+				path := s.Path
+				s.Close()
+				restored, err := Open(path, dir, "m")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer restored.Close()
+				if restored.Metadata.Version != 1 || !reflect.DeepEqual(restored.Load(), history) || !reflect.DeepEqual(restored.LatestWorkflow(), &next) || len(restored.Pending()) != 0 || restored.LatestCompaction().ThroughMessage != len(history)-1 {
+					t.Fatal("workflow changed original messages, metadata, or checkpoint count")
+				}
+			})
+		}
+	}
+}
+
+func TestParsePlanArguments(t *testing.T) {
+	good := []string{`{"plan":" x "}`, `{"plan":"\u754c"}`, `{"pl\u0061n":"x"}`}
+	for _, body := range []string{strings.Repeat("a", 32768), strings.Repeat("界", 10922) + "ab"} {
+		b, _ := json.Marshal(map[string]string{"plan": body})
+		good = append(good, string(b))
+	}
+	bad := []string{
+		``, `{}`, `null`, `[]`, `"plan"`, `{"plan":null}`, `{"plan":1}`, `{"plan":true}`, `{"plan":{}}`, `{"plan":[]}`,
+		`{"plan":""}`, `{"plan":" \t\n\u3000"}`, `{"plan":"a","extra":1}`, `{"Plan":"a"}`,
+		`{"plan":"a","plan":"b"}`, `{"plan":"a","pl\u0061n":"b"}`, `{"plan":"a"} {}`, `{"plan":"a"}x`,
+		`{"plan":"` + string([]byte{0xff}) + `"}`,
+	}
+	for _, body := range []string{strings.Repeat("a", 32769), strings.Repeat("界", 10923)} {
+		b, _ := json.Marshal(map[string]string{"plan": body})
+		bad = append(bad, string(b))
+	}
+	for _, arguments := range good {
+		if _, err := ParsePlanArguments(arguments); err != nil {
+			t.Fatalf("valid arguments length %d: %v", len(arguments), err)
+		}
+	}
+	for i, arguments := range bad {
+		if _, err := ParsePlanArguments(arguments); err == nil {
+			t.Fatalf("invalid arguments case %d accepted", i)
+		}
+	}
+}
+
+func TestWorkflowTransitionMatrix(t *testing.T) {
+	phases := []Phase{PhaseAutoActive, PhasePlanning, PhaseDirectExecuting, PhaseAwaitingApproval, PhaseExecuting, PhaseFinished, PhaseFailed, PhaseCanceled, "ready", "unknown"}
+	for _, from := range phases[:8] {
+		for _, to := range phases {
+			t.Run(string(from)+"/"+string(to), func(t *testing.T) {
+				s, _ := openCompactionTestStore(t)
+				mode := ModePlan
+				if from == PhaseAutoActive {
+					mode = ModeAuto
+				} else if from == PhaseDirectExecuting {
+					mode = ModeExecute
+				}
+				w := workflowStart(t, s, mode)
+				if from == PhaseAwaitingApproval || from == PhaseExecuting {
+					w.Plan = workflowProposal(t, s, true)
+					w.Phase = PhaseAwaitingApproval
+					if err := s.AppendWorkflow(w); err != nil {
+						t.Fatal(err)
+					}
+					if from == PhaseExecuting {
+						w.Phase = from
+						if err := s.AppendWorkflow(w); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if terminal(from) {
+					if from == PhaseFinished {
+						// Planning must submit a plan, not finish directly.
+						s.workflow.Mode, s.workflow.Phase = ModeAuto, PhaseAutoActive
+						w.Mode = ModeAuto
+						appendTestMessages(t, s, deepseek.Message{Role: "assistant", Content: "done"})
+					}
+					w.Phase = from
+					if err := s.AppendWorkflow(w); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := false
+				switch from {
+				case PhaseAutoActive, PhasePlanning:
+					want = to == PhaseAwaitingApproval || to == PhaseFailed || to == PhaseCanceled || (from == PhaseAutoActive && to == PhaseFinished)
+				case PhaseDirectExecuting:
+					want = terminal(to)
+				case PhaseAwaitingApproval:
+					want = to == PhaseExecuting || to == PhaseFailed || to == PhaseCanceled
+				case PhaseExecuting:
+					want = terminal(to) || to == PhaseAwaitingApproval
+				}
+				w.Phase = to
+				if to == PhaseAwaitingApproval && w.Plan == nil && (from == PhaseAutoActive || from == PhasePlanning) {
+					w.Plan = workflowProposal(t, s, false)
+				}
+				if to == PhaseFinished {
+					appendTestMessages(t, s, deepseek.Message{Role: "assistant", Content: "done"})
+				}
+				before, _ := os.ReadFile(s.Path)
+				old := s.LatestWorkflow()
+				err := s.AppendWorkflow(w)
+				if (err == nil) != want {
+					t.Fatalf("transition: %v, want %v", err, want)
+				}
+				if !want {
+					after, _ := os.ReadFile(s.Path)
+					if !bytes.Equal(before, after) || !reflect.DeepEqual(old, s.LatestWorkflow()) || s.failed {
+						t.Fatal("invalid transition changed disk/state")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestWorkflowValidation(t *testing.T) {
+	for _, kind := range []string{
+		"version", "zero task", "skip task", "backward task", "mode", "snapshot mode", "snapshot input",
+		"future input", "wrong role input", "negative input", "superseded input", "active replacement",
+		"missing plan", "unknown kind", "future assistant", "old assistant", "wrong assistant role",
+		"wrong call ID", "future tool", "negative tool", "nonadjacent tool", "mixed stop", "auto stop",
+		"pending await", "pending terminal", "pending approval", "pending start", "plan on terminal", "changed approval", "finished without stop",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			s, _ := openCompactionTestStore(t)
+			w := workflowStart(t, s, ModeAuto)
+			w.Plan = workflowProposal(t, s, false)
+			w.Phase = PhaseAwaitingApproval
+			switch kind {
+			case "version":
+				w.Version = 99
+			case "zero task":
+				w.TaskID = 0
+			case "skip task":
+				w.TaskID = 3
+			case "backward task":
+				w.TaskID = -1
+			case "mode":
+				w.Mode = "unknown"
+			case "snapshot mode":
+				w.Mode = ModePlan
+			case "snapshot input", "wrong role input":
+				w.UserMessage = 0
+			case "future input":
+				w.UserMessage = 99
+			case "negative input":
+				w.UserMessage = -1
+			case "superseded input":
+				appendTestMessages(t, s, deepseek.Message{Role: "user", Content: "new"})
+			case "active replacement":
+				appendTestMessages(t, s, deepseek.Message{Role: "user", Content: "new"})
+				w.TaskID, w.UserMessage, w.Phase, w.Plan = 2, 4, PhaseAutoActive, nil
+			case "missing plan":
+				w.Plan = nil
+			case "unknown kind":
+				w.Plan.Kind = "unknown"
+			case "future assistant":
+				w.Plan.AssistantMessage = 999
+			case "old assistant":
+				w.Plan.AssistantMessage = 0
+			case "wrong assistant role":
+				w.Plan.AssistantMessage = 3
+			case "wrong call ID":
+				w.Plan.ToolCallID = "other"
+			case "future tool":
+				*w.Plan.ToolMessage = 999
+			case "negative tool":
+				*w.Plan.ToolMessage = -1
+			case "nonadjacent tool":
+				*w.Plan.ToolMessage = 2
+			case "mixed stop", "auto stop":
+				p := workflowProposal(t, s, true)
+				if kind == "mixed stop" {
+					p.ToolCallID = "unexpected"
+				}
+				w.Plan = p
+			case "pending approval", "changed approval":
+				if err := s.AppendWorkflow(w); err != nil {
+					t.Fatal(err)
+				}
+				w.Phase = PhaseExecuting
+				if kind == "changed approval" {
+					w.Plan.ToolCallID = "changed"
+				}
+			case "plan on terminal":
+				w.Phase = PhaseFailed
+			case "finished without stop":
+				w.Phase, w.Plan = PhaseFinished, nil
+			}
+			if strings.HasPrefix(kind, "pending") {
+				appendTestMessages(t, s, deepseek.Message{Role: "assistant", ToolCalls: []deepseek.ToolCall{{ID: "read", Type: "function", Function: deepseek.FunctionCall{Name: "read", Arguments: "{}"}}}})
+				switch kind {
+				case "pending terminal":
+					w.Phase, w.Plan = PhaseCanceled, nil
+				case "pending start":
+					// No workflow exists: a pending legacy batch must not start a task.
+					s.workflow = nil
+					w.Phase, w.Plan = PhaseAutoActive, nil
+				}
+			}
+			old := s.LatestWorkflow()
+			before, _ := os.ReadFile(s.Path)
+			if err := s.AppendWorkflow(w); err == nil {
+				t.Fatal("invalid workflow accepted")
+			}
+			after, _ := os.ReadFile(s.Path)
+			if !bytes.Equal(before, after) || !reflect.DeepEqual(old, s.LatestWorkflow()) || s.failed {
+				t.Fatal("invalid workflow changed disk or memory")
+			}
+		})
+	}
+}
+
+func TestWorkflowProposalSourceValidation(t *testing.T) {
+	for _, kind := range []string{"mixed calls", "duplicate calls", "wrong function", "invalid arguments", "failure", "interrupted", "null confirmation", "duplicate status", "extra status", "trailing status", "invalid UTF8 status", "empty stop", "invalid UTF8 stop", "stop tools", "execute proposal"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _ := openCompactionTestStore(t)
+			w := workflowStart(t, s, ModePlan)
+			w.Plan = workflowProposal(t, s, strings.Contains(kind, "stop"))
+			w.Phase = PhaseAwaitingApproval
+			i := w.Plan.AssistantMessage
+			// Mutate in-memory source to test checks independently of Append's
+			// ordinary protocol validation. Replay also validates whole history.
+			switch kind {
+			case "mixed calls", "duplicate calls", "stop tools":
+				c := deepseek.ToolCall{ID: "extra", Type: "function", Function: deepseek.FunctionCall{Name: "read", Arguments: "{}"}}
+				if kind == "duplicate calls" {
+					c = s.messages[i].ToolCalls[0]
+				}
+				s.messages[i].ToolCalls = append(s.messages[i].ToolCalls, c)
+			case "wrong function":
+				s.messages[i].ToolCalls[0].Function.Name = "read"
+			case "invalid arguments":
+				s.messages[i].ToolCalls[0].Function.Arguments = `{"plan":"x","plan":"y"}`
+			case "empty stop":
+				s.messages[i].Content = " \n"
+			case "invalid UTF8 stop":
+				s.messages[i].Content = string([]byte{0xff})
+			case "execute proposal":
+				s.workflow.Mode, w.Mode = ModeExecute, ModeExecute
+			default:
+				results := map[string]string{
+					"failure": `{"status":"error"}`, "interrupted": `{"status":"interrupted"}`, "null confirmation": `{"status":null}`,
+					"duplicate status": `{"status":"error","status":"plan_received"}`, "extra status": `{"status":"plan_received","approved":true}`,
+					"trailing status": `{"status":"plan_received"} {}`, "invalid UTF8 status": `{"status":"` + string([]byte{0xff}) + `"}`,
+				}
+				s.messages[*w.Plan.ToolMessage].Content = results[kind]
+			}
+			if err := s.AppendWorkflow(w); err == nil {
+				t.Fatal("invalid proposal source accepted")
+			}
+		})
+	}
+}
+
+func TestWorkflowWriteAndSyncFailure(t *testing.T) {
+	for _, kind := range []string{"write", "sync", "closed"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _ := openCompactionTestStore(t)
+			w := workflowStart(t, s, ModeAuto)
+			w.Plan = workflowProposal(t, s, false)
+			w.Phase = PhaseAwaitingApproval
+			old, history := s.LatestWorkflow(), s.Load()
+			switch kind {
+			case "write":
+				s.file.Close()
+			case "sync":
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				defer writer.Close()
+				original := s.file
+				defer original.Close()
+				s.file = writer
+			case "closed":
+				s.Close()
+			}
+			if err := s.AppendWorkflow(w); err == nil {
+				t.Fatal("persistence failure accepted")
+			}
+			if !reflect.DeepEqual(old, s.LatestWorkflow()) || !reflect.DeepEqual(history, s.Load()) || (kind != "closed" && !s.failed) {
+				t.Fatal("failed write/Sync published workflow")
+			}
+			if s.AppendWorkflow(w) == nil || s.AppendCompaction(Compaction{1, 2, "retry"}) == nil || s.Append(deepseek.Message{Role: "user"}) == nil {
+				t.Fatal("failed/closed store accepted retry")
+			}
+		})
+	}
+}
+
+func TestMalformedWorkflowRecords(t *testing.T) {
+	base := `{"version":1,"task_id":1,"mode":"auto","phase":"auto_active","user_message":1}`
+	payloads := []string{
+		`{"type":"workflow"}`, `{"type":"workflow","workflow":null}`,
+		`{"type":"workflow","workflow":` + base + `,"message":null}`,
+		`{"type":"workflow","workflow":` + base + `,"metadata":{}}`,
+		`{"type":"workflow","workflow":` + base + `,"compaction":null}`,
+		`{"type":"message","message":{"role":"assistant","content":"x"},"workflow":null}`,
+		`{"type":"metadata","metadata":{},"workflow":null}`,
+		`{"type":"workflow","workflow":` + base + `,"type":"workflow"}`,
+		`{"type":"workflow","workflow":` + base + `,"workflow":` + base + `}`,
+		`{"type":"workflow","workflow":` + base + `} {}`,
+		`{"Type":"workflow","workflow":` + base + `}`,
+	}
+	for _, field := range []string{"version", "task_id", "mode", "phase", "user_message"} {
+		var fields map[string]json.RawMessage
+		json.Unmarshal([]byte(base), &fields)
+		delete(fields, field)
+		b, _ := json.Marshal(fields)
+		payloads = append(payloads, `{"type":"workflow","workflow":`+string(b)+`}`)
+		fields[field] = json.RawMessage("null")
+		b, _ = json.Marshal(fields)
+		payloads = append(payloads, `{"type":"workflow","workflow":`+string(b)+`}`)
+	}
+	for _, body := range []string{
+		strings.Replace(base, `"version":1`, `"version":99`, 1),
+		strings.Replace(base, `"task_id":1`, `"task_id":1.5`, 1),
+		strings.Replace(base, `"user_message":1`, `"user_message":true`, 1),
+		strings.TrimSuffix(base, "}") + `,"extra":1}`,
+		strings.TrimSuffix(base, "}") + `,"mode":"auto"}`,
+		strings.TrimSuffix(base, "}") + `,"plan":null}`,
+		strings.Replace(base, `"phase":"auto_active"`, `"phase":"unknown"`, 1),
+	} {
+		payloads = append(payloads, `{"type":"workflow","workflow":`+body+`}`)
+	}
+	for _, p := range []string{
+		`{}`, `{"kind":"unknown","assistant_message":2}`,
+		`{"kind":"assistant_stop"}`, `{"kind":"assistant_stop","assistant_message":null}`,
+		`{"kind":"assistant_stop","assistant_message":2,"tool_call_id":""}`,
+		`{"kind":"assistant_stop","assistant_message":2,"tool_message":null}`,
+		`{"kind":"assistant_stop","assistant_message":2,"extra":1}`,
+		`{"kind":"assistant_stop","assistant_message":2,"kind":"assistant_stop"}`,
+		`{"kind":"propose_plan","assistant_message":2,"tool_call_id":"a"}`,
+		`{"kind":"propose_plan","assistant_message":2,"tool_message":3}`,
+		`{"kind":"propose_plan","assistant_message":2,"tool_call_id":"","tool_message":3}`,
+		`{"kind":"propose_plan","assistant_message":2,"tool_call_id":"a","tool_message":null}`,
+	} {
+		payloads = append(payloads, `{"type":"workflow","workflow":`+strings.TrimSuffix(base, "}")+`,"plan":`+p+`}}`)
+	}
+	for i, payload := range payloads {
+		t.Run(string(rune('A'+i)), func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			appendTestMessages(t, s, deepseek.Message{Role: "system"}, deepseek.Message{Role: "user"})
+			path := s.Path
+			s.Close()
+			before, _ := os.ReadFile(path)
+			log := append(before, []byte(payload+"\n"+`{"type":"message","message":{"role":"assistant","content":"later"}}`+"\n")...)
+			if err := os.WriteFile(path, log, 0600); err != nil {
+				t.Fatal(err)
+			}
+			os.Chmod(path, 0755)
+			if restored, err := Open(path, dir, "m"); err == nil {
+				restored.Close()
+				t.Fatalf("accepted malformed workflow %s", payload)
+			}
+			after, _ := os.ReadFile(path)
+			st, _ := os.Stat(path)
+			if !bytes.Equal(log, after) || st.Mode().Perm() != 0755 {
+				t.Fatal("complete corruption changed disk/permissions")
+			}
+		})
+	}
+}
+
+func TestWorkflowReplayPositionAndInterruptionWindows(t *testing.T) {
+	for _, window := range []string{"pending", "confirmation before await", "stop before await", "await", "future input", "future assistant", "future tool", "pending terminal"} {
+		t.Run(window, func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			w := workflowStart(t, s, ModePlan)
+			i, j := 2, 3
+			w.Plan = &PlanReference{Kind: "propose_plan", AssistantMessage: i, ToolCallID: "same_id", ToolMessage: &j}
+			w.Phase = PhaseAwaitingApproval
+			valid := true
+			switch window {
+			case "future input":
+				valid = false
+				w.UserMessage, w.Plan, w.Phase = 4, nil, PhaseFailed
+			case "future assistant", "future tool", "pending terminal":
+				valid = false
+			case "stop before await":
+				workflowProposal(t, s, true)
+			default:
+				workflowProposal(t, s, false)
+			}
+			if window == "future tool" || window == "pending" || window == "pending terminal" {
+				// Save assistant only; append the result later for invalid replay.
+				s.messages = s.messages[:2]
+				path := s.Path
+				s.Close()
+				b, _ := os.ReadFile(path)
+				lines := bytes.SplitAfter(b, []byte("\n"))
+				// metadata, two messages, workflow, then optional proposal.
+				if len(lines) > 5 {
+					b = bytes.Join(lines[:5], nil)
+				} else {
+					// The future-tool cases have not appended the assistant yet.
+					c := deepseek.Message{Role: "assistant", ToolCalls: []deepseek.ToolCall{{ID: "same_id", Type: "function", Function: deepseek.FunctionCall{Name: "propose_plan", Arguments: `{"plan":"x"}`}}}}
+					rec, _ := json.Marshal(record{Type: "message", Message: &c})
+					b = append(b, append(rec, '\n')...)
+				}
+				os.WriteFile(path, b, 0600)
+				var err error
+				s, err = Open(path, dir, "m")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+			}
+			if !valid {
+				if window == "pending terminal" {
+					w.Phase, w.Plan = PhaseFailed, nil
+				}
+				if err := s.write(record{Type: "workflow", Workflow: &w}); err != nil {
+					t.Fatal(err)
+				}
+				if len(s.Pending()) > 0 {
+					appendTestMessages(t, s, deepseek.Message{Role: "tool", ToolCallID: "same_id", Content: `{"status":"plan_received"}`})
+				} else {
+					appendTestMessages(t, s, deepseek.Message{Role: "assistant", Content: "future"}, deepseek.Message{Role: "user", Content: "future input"})
+				}
+			} else if window == "await" {
+				if err := s.AppendWorkflow(w); err != nil {
+					t.Fatal(err)
+				}
+			}
+			history, old := s.Load(), s.LatestWorkflow()
+			path := s.Path
+			s.Close()
+			restored, err := Open(path, dir, "m")
+			if !valid {
+				if err == nil {
+					restored.Close()
+					t.Fatal("later history legalized invalid workflow")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			if !reflect.DeepEqual(history, restored.Load()) || !reflect.DeepEqual(old, restored.LatestWorkflow()) {
+				t.Fatal("Open synthesized interrupted result or workflow")
+			}
+			if window == "pending" && len(restored.Pending()) != 1 {
+				t.Fatal("Open repaired pending instead of leaving it to Agent")
+			}
+		})
+	}
+}
+
+func TestWorkflowLegacyAndTrailingRecovery(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		for _, tail := range []string{`{"type":"workflow","workflow":`, `{"type":"workflow","workflow":{"version":1}}`} {
+			s, dir := openCompactionTestStore(t)
+			appendTestMessages(t, s, compactionTestHistory()...)
+			if checkpoint {
+				if err := s.AppendCompaction(Compaction{1, 4, "approved in summary is not approval"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := os.ReadFile(s.Path)
+			path, history := s.Path, s.Load()
+			s.Close()
+			os.WriteFile(path, append(append([]byte(nil), before...), []byte(tail)...), 0600)
+			restored, err := Open(path, dir, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if restored.LatestWorkflow() != nil || len(restored.Warnings) != 1 || !reflect.DeepEqual(history, restored.Load()) {
+				t.Fatal("legacy log acquired workflow or lost history")
+			}
+			after, _ := os.ReadFile(path)
+			if !bytes.Equal(before, after) {
+				t.Fatal("trailing workflow did not truncate to durable prefix")
+			}
+			appendTestMessages(t, restored, deepseek.Message{Role: "user", Content: "new task"})
+			w := Workflow{Version: 1, TaskID: 1, Mode: ModeAuto, Phase: PhaseAutoActive, UserMessage: len(history)}
+			if err := restored.AppendWorkflow(w); err != nil {
+				t.Fatal(err)
+			}
+			restored.Close()
+		}
+	}
+}

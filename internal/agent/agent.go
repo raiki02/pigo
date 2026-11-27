@@ -34,6 +34,9 @@ type Log interface {
 	Append(deepseek.Message) error
 	LatestCompaction() *session.Compaction
 	AppendCompaction(session.Compaction) error
+	LatestWorkflow() *session.Workflow
+	AppendWorkflow(session.Workflow) error
+	PlanText(session.PlanReference) (string, error)
 }
 type Agent struct {
 	Model           Model
@@ -44,9 +47,24 @@ type Agent struct {
 	ToolEvent       func(deepseek.ToolCall, string)
 	Compaction      CompactionOptions
 	CompactionEvent func(CompactionEvent)
+	TurnStoppedHook TurnStoppedHook // optional trusted Go callback; nil by default
+	mode            session.Mode
 }
 
 func New(model Model, registry *tools.Registry, store *session.Store, maxSteps int, options ...CompactionOptions) (*Agent, error) {
+	return NewWithMode(model, registry, store, maxSteps, session.ModeAuto, options...)
+}
+
+// NewWithMode selects only the initial preference for future tasks. Unlike
+// SetMode, construction preserves a recovered plan awaiting approval. This Go
+// initialization API is not exposed as a model tool or an approval mechanism.
+func NewWithMode(model Model, registry *tools.Registry, store *session.Store, maxSteps int, mode session.Mode, options ...CompactionOptions) (*Agent, error) {
+	registry.SetBusinessAllowed(false)
+	switch mode {
+	case session.ModeAuto, session.ModePlan, session.ModeExecute:
+	default:
+		return nil, errors.New("mode must be auto, plan, or execute")
+	}
 	compaction := DefaultCompactionOptions()
 	if len(options) > 1 {
 		return nil, errors.New("expected at most one set of compaction options")
@@ -63,7 +81,7 @@ func New(model Model, registry *tools.Registry, store *session.Store, maxSteps i
 	if maxSteps <= 0 {
 		maxSteps = 20
 	}
-	a := &Agent{Model: model, Tools: registry, Store: store, MaxSteps: maxSteps, Compaction: compaction}
+	a := &Agent{Model: model, Tools: registry, Store: store, MaxSteps: maxSteps, Compaction: compaction, mode: mode}
 	if len(store.Load()) == 0 {
 		content, err := initialContext(registry.Workdir)
 		if err != nil {
@@ -74,9 +92,12 @@ func New(model Model, registry *tools.Registry, store *session.Store, maxSteps i
 		}
 	}
 	for _, c := range store.Pending() {
-		if err := store.Append(deepseek.Message{Role: "tool", ToolCallID: c.ID, Content: tools.ErrorResult(errors.New("interrupted: previous execution state is uncertain; not replayed"))}); err != nil {
+		if err := a.append(deepseek.Message{Role: "tool", ToolCallID: c.ID, Content: tools.ErrorResult(errors.New("interrupted: previous execution state is uncertain; not replayed"))}); err != nil {
 			return nil, err
 		}
+	}
+	if err := a.recoverWorkflow(); err != nil {
+		return nil, err
 	}
 	return a, nil
 }
@@ -162,6 +183,7 @@ func (a *Agent) append(m deepseek.Message) error {
 	return nil
 }
 func (a *Agent) RunTurn(ctx context.Context, input string) error {
+	a.Tools.SetBusinessAllowed(false)
 	if len(input) > MaxInput || !utf8.ValidString(input) {
 		return errors.New("input exceeds 64 KiB or is not UTF-8")
 	}
@@ -172,14 +194,52 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 	if len(a.Store.Pending()) != 0 {
 		return errors.New("cannot start turn with pending tool calls")
 	}
-	defs := tools.Definitions()
-	prepared, err := a.prepareContext(ctx, &m, defs)
+	if err := a.cancelAwaiting(); err != nil {
+		return err
+	}
+	old := a.Store.LatestWorkflow()
+	if old != nil && !workflowTerminal(old.Phase) {
+		return errors.New("interrupted active workflow requires recovery before a new task")
+	}
+	w := session.Workflow{Version: session.WorkflowVersion, TaskID: 1, Mode: a.Mode(), UserMessage: len(a.Store.Load())}
+	if old != nil {
+		w.TaskID = old.TaskID + 1
+	}
+	w.Phase = startPhase(w.Mode)
+	defs := workflowDefinitions(w)
+	prepared, err := a.prepareContext(ctx, &m, defs, requestExtras{control: workflowControl(w, defs)})
 	if err != nil {
 		return err
 	}
 	if err := a.append(m); err != nil {
 		return err
 	}
+	if err := a.appendWorkflow(w); err != nil {
+		return err
+	}
+	a.Tools.SetBusinessAllowed(w.Phase != session.PhasePlanning)
+	return a.runWorkflow(ctx, w, defs, prepared)
+}
+
+// runWorkflow is shared by new tasks and explicit approval. Only the caller's
+// successfully synced workflow can open the Registry gate.
+func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deepseek.ToolDefinition, prepared []deepseek.Message) (result error) {
+	// Notification failures/cancellation cannot overwrite a durable normal stop
+	// (including a valid planning stop awaiting approval).
+	stopCommitted := false
+	defer func() {
+		a.Tools.SetBusinessAllowed(false)
+		if result != nil && !stopCommitted && !errors.Is(result, ErrSessionPersistence) {
+			phase := session.PhaseFailed
+			if ctx.Err() != nil || errors.Is(result, context.Canceled) || errors.Is(result, context.DeadlineExceeded) {
+				phase = session.PhaseCanceled
+			}
+			w.Phase = phase
+			if err := a.appendWorkflow(w); err != nil {
+				result = err // Persistence failure always takes precedence.
+			}
+		}
+	}()
 	steps := a.MaxSteps
 	if steps <= 0 {
 		steps = 20
@@ -189,45 +249,109 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 			return err
 		}
 		messages := prepared
-		if step > 0 {
-			messages, err = a.prepareContext(ctx, nil, defs)
+		var err error
+		if messages == nil {
+			messages, err = a.prepareWorkflowContext(ctx, w, defs)
 			if err != nil {
 				return err
 			}
 		}
+		prepared = nil
 		response, err := a.Model.Stream(ctx, messages, defs, a.Text)
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
 		if err != nil {
 			return err
 		}
 		if err = deepseek.ValidateResponse(response, defs); err != nil {
 			return err
 		}
-		// Parameter validation covers the full batch before persistence/execution.
+		if response.Message.ToolCallID != "" {
+			return errors.New("assistant response has tool_call_id")
+		}
+		proposal := false
+		// Preflight the whole response, including control exclusivity, before
+		// persisting any assistant or executing even a read in this batch.
 		for _, c := range response.Message.ToolCalls {
+			if c.Function.Name == "propose_plan" {
+				if len(response.Message.ToolCalls) != 1 {
+					return errors.New("propose_plan must be the only tool call")
+				}
+				if _, err = session.ParsePlanArguments(c.Function.Arguments); err != nil {
+					return err
+				}
+				proposal = true
+				continue
+			}
 			if err = a.Tools.Validate(c); err != nil {
 				return fmt.Errorf("invalid tool batch: %w", err)
 			}
 		}
+		if response.FinishReason == "stop" && w.Phase == session.PhasePlanning &&
+			(!utf8.ValidString(response.Message.Content) || strings.TrimSpace(response.Message.Content) == "") {
+			return errors.New("planning stop requires a nonempty UTF-8 plan")
+		}
 		if err = ctx.Err(); err != nil {
 			return err
 		}
+		assistantIndex := len(a.Store.Load())
 		if err = a.append(response.Message); err != nil {
 			return err
 		}
 		if response.FinishReason == "stop" {
-			return nil
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			a.Tools.SetBusinessAllowed(false)
+			phase := stoppedPhase(w.Phase)
+			w.Phase = session.PhaseFinished
+			if phase == TurnPhasePlan {
+				w.Phase = session.PhaseAwaitingApproval
+				w.Plan = &session.PlanReference{Kind: "assistant_stop", AssistantMessage: assistantIndex}
+			}
+			if err := a.appendWorkflow(w); err != nil {
+				return err
+			}
+			stopCommitted = true
+			return a.notifyTurnStopped(ctx, w.TaskID, phase, response.Message)
+		}
+		if proposal {
+			c := response.Message.ToolCalls[0]
+			confirmation := `{"status":"plan_received"}`
+			if ctx.Err() != nil {
+				confirmation = tools.ErrorResult(errors.New("canceled: plan not submitted"))
+			}
+			if err = a.append(deepseek.Message{Role: "tool", ToolCallID: c.ID, Content: confirmation}); err != nil {
+				return err
+			}
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			a.Tools.SetBusinessAllowed(false)
+			toolIndex := assistantIndex + 1
+			w.Phase = session.PhaseAwaitingApproval
+			w.Plan = &session.PlanReference{Kind: "propose_plan", AssistantMessage: assistantIndex, ToolCallID: c.ID, ToolMessage: &toolIndex}
+			if err := a.appendWorkflow(w); err != nil {
+				return err
+			}
+			return ctx.Err() // A pause, not a fabricated stop/request.
 		}
 		// Finish the entire persisted batch before evaluating context growth.
 		// Cancellation still gets paired explicit results; disk failure stops.
 		for _, c := range response.Message.ToolCalls {
 			var result string
 			if ctx.Err() != nil {
+				a.Tools.SetBusinessAllowed(false)
 				result = tools.ErrorResult(errors.New("canceled: tool not executed"))
 			} else {
 				if a.ToolEvent != nil {
 					a.ToolEvent(c, "")
 				}
 				result = a.Tools.Execute(ctx, c)
+				if ctx.Err() != nil {
+					a.Tools.SetBusinessAllowed(false)
+				}
 			}
 			if err = a.append(deepseek.Message{Role: "tool", ToolCallID: c.ID, Content: result}); err != nil {
 				return err

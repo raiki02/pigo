@@ -19,13 +19,16 @@ import (
 const MaxFile = 1 << 20
 const MaxOutput = 64 << 10
 
+var ErrBusinessLocked = errors.New("business execution is locked")
+
 type Authorize func(context.Context, deepseek.ToolCall) bool
 type Registry struct {
-	Workdir     string
-	BashTimeout time.Duration
-	Authorize   Authorize
-	sessionPath string
-	sessionInfo os.FileInfo
+	Workdir         string
+	BashTimeout     time.Duration
+	Authorize       Authorize
+	sessionPath     string
+	sessionInfo     os.FileInfo
+	businessAllowed bool
 }
 type args struct {
 	Path    *string `json:"path,omitempty"`
@@ -58,6 +61,24 @@ func New(workdir string, timeout time.Duration, auth Authorize) (*Registry, erro
 		return nil, errors.New("bash timeout exceeds 300s")
 	}
 	return &Registry{Workdir: p, BashTimeout: timeout, Authorize: auth}, nil
+}
+
+// SetBusinessAllowed controls the workflow gate independently of Authorize.
+// New registries are locked. The Agent must only open the gate after the
+// permitting workflow is persisted, and close it on termination or failure.
+// Like tool execution, permission changes must be serialized by the caller.
+func (r *Registry) SetBusinessAllowed(allowed bool) {
+	r.businessAllowed = allowed
+}
+
+func (r *Registry) checkBusinessAllowed(name string) error {
+	switch name {
+	case "write", "edit", "bash":
+		if !r.businessAllowed {
+			return ErrBusinessLocked
+		}
+	}
+	return nil
 }
 
 // ProtectSession protects the opened session from write/edit, including hardlinks.
@@ -153,8 +174,10 @@ func parse(name, raw string) (args, error) {
 	return a, nil
 }
 func (r *Registry) Validate(c deepseek.ToolCall) error {
-	_, err := parse(c.Function.Name, c.Function.Arguments)
-	return err
+	if _, err := parse(c.Function.Name, c.Function.Arguments); err != nil {
+		return err
+	}
+	return r.checkBusinessAllowed(c.Function.Name)
 }
 func ErrorResult(err error) string {
 	b, _ := json.Marshal(map[string]string{"error": err.Error()})
@@ -163,6 +186,9 @@ func ErrorResult(err error) string {
 func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
 	a, err := parse(c.Function.Name, c.Function.Arguments)
 	if err != nil {
+		return ErrorResult(err)
+	}
+	if err = r.checkBusinessAllowed(c.Function.Name); err != nil {
 		return ErrorResult(err)
 	}
 	if err = ctx.Err(); err != nil {

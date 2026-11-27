@@ -27,7 +27,11 @@ export DEEPSEEK_API_KEY='你的 API Key'
 输入编程任务，模型会流式输出，并按需使用 `read`、`write`、`edit`、`bash`。`write/edit/bash` 默认逐次询问授权，输入 `y` 或 `yes` 才执行；`read` 不需要确认。
 
 - `/help`：显示帮助
-- `/compact`：手动压缩已完成的历史，无需工具授权，但可能产生额外模型 API 费用
+- `/mode`：查看新任务模式偏好和当前任务阶段
+- `/mode auto|plan|execute`：设置后续任务模式，并取消当前待审方案；即使设置同一模式也会取消
+- `/plan`：等价于 `/mode plan`，等待新任务，不立即请求模型
+- `/execute`：批准并执行当前待审方案，不改变后续任务模式
+- `/compact`：手动压缩已完成的历史，无需工具授权，但可能产生额外模型 API 费用；不批准或取消待审方案
 - `/exit` 或 EOF：退出
 - Ctrl+C：运行中取消当前轮，空闲时退出
 
@@ -49,6 +53,49 @@ export DEEPSEEK_API_KEY='你的 API Key'
 ```
 
 恢复时必须指定相同的真实工作目录；使用会话保存的模型和初始项目上下文，`-model` 不覆盖恢复会话的模型。会话带排他锁，不能同时打开写入。末尾残缺记录会被裁剪并提示，中间损坏会报错。未完成工具调用标记为 interrupted，不自动重放。
+
+## 计划模式与执行门禁
+
+模式是后续新任务的偏好，不是当前任务阶段或工具授权：
+
+| 模式 | 行为 |
+|---|---|
+| `auto`（默认） | 在正常模型请求中直接处理，或提交计划等待批准；没有独立分类请求 |
+| `plan` | 强制只读调查并形成方案；只允许 read 和内部 propose_plan，禁止 write/edit/bash |
+| `execute` | 直接处理，不要求计划，仍受普通工具授权 |
+
+```sh
+./pigo -workdir /path/to/project -mode plan
+./pigo -workdir /path/to/project -mode execute -prompt '修复测试' -yes
+```
+
+模型在 auto/plan 中可以用唯一的 `propose_plan` 调用提交方案。该动作仅保存到会话，不写 Markdown、不开 shell、不能批准自己；正文非空 UTF-8 且最多 32 KiB。与其他工具混合的批次整体拒绝。完成真实 assistant/tool 配对并保存待审状态后立即暂停，不为此额外请求模型生成 stop。强制 plan 也可用真实非空 assistant stop 提交最终方案；auto 中普通回答提到“计划”不会自动建立审批状态。
+
+CLI 展示当前方案的实际正文，再提示 `/execute`；恢复待审会话同样先展示。正文来自持久化引用，不以模型附带说明或摘要替代；终端控制字符安全转义，正文不截断。批准记录 Sync 成功后才开放执行；每次新任务重新采用当前模式，批准不会继承。等待批准时新输入会取消旧方案，`/mode` 查询不取消，模式设置和 `/plan` 会取消。
+
+**auto 不保证修改前一定有方案。** 模型可能选择直接路径，尤其 `-yes` 时可按原授权产生副作用；后续提交计划不回滚先前修改。要求修改前审批时使用 plan。计划期和待审期的 write/edit/bash 由 Registry 在授权回调前硬拒绝，`-yes` 不能绕过；批准后仍按原有工具确认与工作区边界执行。只读门禁不是 OS 沙箱，执行期 bash 仍非沙箱。
+
+`-prompt` 可在 auto/execute 直接完成，auto 提交方案或 plan 模式形成方案时暂停并退出，显示恢复会话路径；用 `-session` 恢复交互后输入 `/execute`。没有自动批准参数。创建 Agent/Registry、任务结束、错误、取消和退出均关闭业务工具许可。
+
+workflow 记录保存任务 mode 快照、阶段和原始目标/方案消息引用，不修改原始 system 或 Skill 快照。压缩后的请求仍从完整日志取回必要目标/方案，正文作为低权限参考，程序阶段控制及实际工具定义一同计入字节预算；必要参考过大时明确停止，不丢弃后执行错误任务。模型、Skill、摘要或方案文字不能批准。
+
+恢复不自动执行或重放工具/回调，pending 补 interrupted。已批准执行中断且有方案时回到待审，必须重新 `/execute`；无有效方案的活动任务记失败，需重新输入。完整提交但待审记录未写的崩溃窗口只从合法成功配对恢复方案，不从普通 assistant 正文猜测 stop。旧纯消息/compaction 日志兼容，metadata 保持 Version=1，workflow 自身版本化；含 workflow 的会话不能交给不支持该记录的旧程序继续使用。
+
+## 进程内正常 stop Hook
+
+Go 调用方可设置 `a.TurnStoppedHook`：
+
+```go
+a.TurnStoppedHook = func(ctx context.Context, event agent.TurnStoppedEvent) error {
+    // event.TaskID、Phase、FinalMessage、MessageCount
+    // 同步处理通知；自行遵守 ctx，不修改事件外的执行许可。
+    return nil
+}
+```
+
+默认 nil，没有 CLI 脚本/HTTP Hook，也不会自动更新任务清单。仅真实正常 assistant stop、最终消息和阶段状态已 Sync、工具配对完整且权限关闭后同步调用一次。Phase 是实际 auto/plan/execute 阶段，FinalMessage 是独立副本，MessageCount 是完整原始消息数。**stop 不是任务验收成功。** propose_plan 暂停、工具结束、摘要、控制命令、取消和错误不触发；不会为了回调再请求模型。
+
+错误可用 `errors.Is(err, agent.ErrHook)` 判断，CLI 不输出任意回调错误正文。回调失败不撤销已完成事实或有效待审方案、不恢复权限、不自动重试。回调须自行响应 context，不强制终止任意 Go 函数；崩溃可能在落盘与通知之间漏通知，恢复不重放，不保证可靠交付或 exactly-once。现有 ToolEvent/CompactionEvent 与此独立。
 
 ## 上下文压缩
 
@@ -117,11 +164,12 @@ description: 用于运行项目测试、诊断失败并验证修复。
 | 参数 | 默认值 / 行为 |
 |---|---|
 | `-workdir` | 当前目录 |
-| `-prompt` | 非空时执行单次任务，否则进入交互 |
+| `-prompt` | 非空时处理单次任务；提交方案会暂停，否则进入交互 |
+| `-mode` | 默认 `auto`；仅接受 `auto`、`plan`、`execute` |
 | `-session` | 恢复指定 JSONL；不指定则创建新会话 |
 | `-model` | `DEEPSEEK_MODEL`，未设置时为 `deepseek-flash` |
 | `-base-url` | `DEEPSEEK_BASE_URL`，未设置时为 `https://api.deepseek.com` |
-| `-yes` | 默认关闭，开启后跳过工具授权 |
+| `-yes` | 默认关闭；仅跳过普通工具授权，不能批准方案或绕过计划门禁 |
 | `-max-steps` | 每轮最多 20 次普通任务模型请求，不包含摘要请求 |
 | `-auto-compact` | 默认 `true`；`-auto-compact=false` 仅关闭自动压缩 |
 | `-compact-trigger` | 默认 `786432` 字节，达到时尝试自动压缩 |
