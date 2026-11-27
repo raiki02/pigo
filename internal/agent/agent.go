@@ -20,6 +20,11 @@ import (
 const MaxInput = 64 << 10
 const MaxMessages = 1 << 20
 
+// These sentinels let command callers distinguish fatal persistence/cancellation
+// from recoverable model or compaction errors without inspecting sensitive text.
+var ErrSessionPersistence = errors.New("session persistence failed")
+var ErrContextLimit = errors.New("effective message context exceeds 1 MiB; compact or start a new session")
+
 type Model interface {
 	Stream(context.Context, []deepseek.Message, []deepseek.ToolDefinition, func(string)) (deepseek.Response, error)
 }
@@ -27,24 +32,38 @@ type Log interface {
 	Load() []deepseek.Message
 	Pending() []deepseek.ToolCall
 	Append(deepseek.Message) error
+	LatestCompaction() *session.Compaction
+	AppendCompaction(session.Compaction) error
 }
 type Agent struct {
-	Model     Model
-	Tools     *tools.Registry
-	Store     Log
-	MaxSteps  int
-	Text      func(string)
-	ToolEvent func(deepseek.ToolCall, string)
+	Model           Model
+	Tools           *tools.Registry
+	Store           Log
+	MaxSteps        int
+	Text            func(string)
+	ToolEvent       func(deepseek.ToolCall, string)
+	Compaction      CompactionOptions
+	CompactionEvent func(CompactionEvent)
 }
 
-func New(model Model, registry *tools.Registry, store *session.Store, maxSteps int) (*Agent, error) {
+func New(model Model, registry *tools.Registry, store *session.Store, maxSteps int, options ...CompactionOptions) (*Agent, error) {
+	compaction := DefaultCompactionOptions()
+	if len(options) > 1 {
+		return nil, errors.New("expected at most one set of compaction options")
+	}
+	if len(options) == 1 {
+		compaction = options[0]
+	}
+	if err := compaction.Validate(); err != nil {
+		return nil, err
+	}
 	if err := registry.ProtectSession(store.Path); err != nil {
 		return nil, err
 	}
 	if maxSteps <= 0 {
 		maxSteps = 20
 	}
-	a := &Agent{Model: model, Tools: registry, Store: store, MaxSteps: maxSteps}
+	a := &Agent{Model: model, Tools: registry, Store: store, MaxSteps: maxSteps, Compaction: compaction}
 	if len(store.Load()) == 0 {
 		content, err := initialContext(registry.Workdir)
 		if err != nil {
@@ -132,13 +151,13 @@ func sizeCheck(messages []deepseek.Message) error {
 		return err
 	}
 	if len(b) > MaxMessages {
-		return errors.New("message history exceeds 1 MiB; start a new session")
+		return ErrContextLimit
 	}
 	return nil
 }
 func (a *Agent) append(m deepseek.Message) error {
 	if err := a.Store.Append(m); err != nil {
-		return fmt.Errorf("session persistence failed: %w", err)
+		return fmt.Errorf("%w: %w", ErrSessionPersistence, err)
 	}
 	return nil
 }
@@ -150,7 +169,12 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 		return err
 	}
 	m := deepseek.Message{Role: "user", Content: input}
-	if err := sizeCheck(append(a.Store.Load(), m)); err != nil {
+	if len(a.Store.Pending()) != 0 {
+		return errors.New("cannot start turn with pending tool calls")
+	}
+	defs := tools.Definitions()
+	prepared, err := a.prepareContext(ctx, &m, defs)
+	if err != nil {
 		return err
 	}
 	if err := a.append(m); err != nil {
@@ -160,14 +184,16 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 	if steps <= 0 {
 		steps = 20
 	}
-	defs := tools.Definitions()
 	for step := 0; step < steps; step++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		messages := a.Store.Load()
-		if err := sizeCheck(messages); err != nil {
-			return err
+		messages := prepared
+		if step > 0 {
+			messages, err = a.prepareContext(ctx, nil, defs)
+			if err != nil {
+				return err
+			}
 		}
 		response, err := a.Model.Stream(ctx, messages, defs, a.Text)
 		if err != nil {
@@ -189,16 +215,14 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 			return err
 		}
 		if response.FinishReason == "stop" {
-			return sizeCheck(a.Store.Load())
+			return nil
 		}
-		// Keep protocol pairing even when cancellation or size protection intervenes.
-		historyErr := sizeCheck(a.Store.Load())
+		// Finish the entire persisted batch before evaluating context growth.
+		// Cancellation still gets paired explicit results; disk failure stops.
 		for _, c := range response.Message.ToolCalls {
 			var result string
 			if ctx.Err() != nil {
 				result = tools.ErrorResult(errors.New("canceled: tool not executed"))
-			} else if historyErr != nil {
-				result = tools.ErrorResult(historyErr)
 			} else {
 				if a.ToolEvent != nil {
 					a.ToolEvent(c, "")
@@ -211,15 +235,9 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 			if a.ToolEvent != nil {
 				a.ToolEvent(c, result)
 			}
-			if historyErr == nil {
-				historyErr = sizeCheck(a.Store.Load())
-			}
 		}
 		if err = ctx.Err(); err != nil {
 			return err
-		}
-		if historyErr != nil {
-			return historyErr
 		}
 	}
 	return fmt.Errorf("maximum model requests reached (%d)", steps)

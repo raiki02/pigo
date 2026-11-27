@@ -126,6 +126,7 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 	c, err := config.Parse(args, getenv)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -model NAME -base-url URL -yes -max-steps N -request-timeout 120s -bash-timeout 60s")
+		fmt.Fprintln(out, compactionHelp)
 		return 0
 	}
 	if err != nil {
@@ -189,12 +190,26 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 		fmt.Fprintln(errout, err)
 		return 1
 	}
-	a, err := agent.New(client, registry, store, c.MaxSteps)
+	a, err := agent.New(client, registry, store, c.MaxSteps, agent.CompactionOptions{
+		Auto: c.AutoCompact, TriggerBytes: c.CompactTrigger, TargetBytes: c.CompactTarget,
+	})
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
 	}
 	a.Text = func(s string) { fmt.Fprint(out, s) }
+	compactionStarted, compactionFailed := false, false
+	a.CompactionEvent = func(event agent.CompactionEvent) {
+		compactionStarted = true
+		if event.State == "failure" {
+			compactionFailed = true
+		}
+		fmt.Fprintf(errout, "[compact %s] bytes %d -> %d; covered messages %d; through message %d; summary requests %d\n",
+			event.State, event.BeforeBytes, event.AfterBytes, event.CoveredMessages, event.ThroughMessage, event.Requests)
+		if event.State == "begin" {
+			fmt.Fprintln(errout, "Compaction summary requests incur additional model API costs; no tool approval is required.")
+		}
+	}
 	a.ToolEvent = func(call deepseek.ToolCall, result string) {
 		if result == "" {
 			fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
@@ -205,10 +220,16 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 	turn := func(prompt string) error {
 		ctx, end := state.begin(root)
 		defer end()
+		compactionStarted, compactionFailed = false, false
 		err := a.RunTurn(ctx, prompt)
 		fmt.Fprintln(out)
 		if err != nil {
-			fmt.Fprintln(errout, "Turn stopped:", err)
+			if compactionFailed {
+				// A wrapped summary/model error may contain historical data.
+				fmt.Fprintln(errout, "Turn stopped:", compactionStopReason(err))
+			} else {
+				fmt.Fprintln(errout, "Turn stopped:", err)
+			}
 		}
 		return err
 	}
@@ -218,7 +239,8 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 		}
 		return 0
 	}
-	fmt.Fprintln(errout, "Pigo interactive: /help, /exit. Ctrl+C cancels an active turn; at idle it exits.")
+	fmt.Fprintln(errout, "Pigo interactive: /help, /compact, /exit. Ctrl+C cancels an active turn or compaction; at idle it exits.")
+	fmt.Fprintln(errout, compactionHelp)
 	for {
 		fmt.Fprint(errout, "> ")
 		line, err := input.next(root)
@@ -237,18 +259,58 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 			return 0
 		case "/help":
 			fmt.Fprintln(out, "Enter a coding task. /exit quits; /help shows help. write/edit/bash require approval unless -yes. Bash is not a sandbox.")
+			fmt.Fprintln(out, compactionHelp)
+			continue
+		case "/compact":
+			ctx, end := state.begin(root)
+			compactionStarted, compactionFailed = false, false
+			err := a.Compact(ctx)
+			end()
+			if err != nil {
+				fmt.Fprintln(errout, "Compaction stopped:", compactionStopReason(err))
+				if errors.Is(err, agent.ErrSessionPersistence) {
+					return 1
+				}
+			} else if !compactionStarted {
+				fmt.Fprintln(errout, "Compaction no-op: no new completed history to compact; no summary request or additional model cost.")
+			}
+			if root.Err() != nil {
+				return 0
+			}
 			continue
 		case "":
 			continue
 		}
 		if err := turn(line); err != nil {
 			// Disk errors poison this store; never continue to perform side effects.
-			if strings.Contains(err.Error(), "session persistence failed") {
+			if errors.Is(err, agent.ErrSessionPersistence) {
 				return 1
 			}
 		}
 		if root.Err() != nil {
 			return 0
 		}
+	}
+}
+
+const compactionHelp = `/compact summarizes completed history without tool approval (even without -yes or with -auto-compact=false); summary requests incur additional model API costs.
+-auto-compact=true: automatically compact before requests, including -prompt; false disables only automatic compaction.
+-compact-trigger 786432: trigger bytes; -compact-target 524288: target bytes.
+Budgets count messages JSON plus tools JSON, not tokens or the full HTTP request; require 0 < target < trigger < 1048576.`
+
+// Do not print model error text: summary failures can contain sensitive history
+// or summary fragments, including when wrapped in a context-limit error.
+func compactionStopReason(err error) string {
+	switch {
+	case errors.Is(err, agent.ErrSessionPersistence):
+		return "session persistence failed; exiting"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request deadline exceeded"
+	case errors.Is(err, agent.ErrContextLimit):
+		return "effective message context exceeds 1 MiB; compact or start a new session"
+	default:
+		return "summary failed; history and checkpoint unchanged; retry /compact, adjust budgets, or start a new session"
 	}
 }

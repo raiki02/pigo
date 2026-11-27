@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,5 +24,48 @@ func TestParse(t *testing.T) {
 	_, err = Parse([]string{"-workdir", dir}, func(string) string { return "" })
 	if err == nil || strings.Contains(err.Error(), "test-secret") {
 		t.Fatal(err)
+	}
+}
+
+func TestCompactionConfig(t *testing.T) {
+	dir := t.TempDir()
+	var lookups []string
+	env := func(k string) string {
+		lookups = append(lookups, k)
+		if k == "DEEPSEEK_API_KEY" {
+			return "fake"
+		}
+		return ""
+	}
+	parse := func(extra ...string) (Config, error) {
+		return Parse(append([]string{"-workdir", dir}, extra...), env)
+	}
+	c, err := parse()
+	if err != nil || !c.AutoCompact || c.CompactTrigger != 786432 || c.CompactTarget != 524288 {
+		t.Fatalf("defaults: %+v, %v", c, err)
+	}
+	for _, k := range lookups {
+		if k != "DEEPSEEK_MODEL" && k != "DEEPSEEK_BASE_URL" && k != "DEEPSEEK_API_KEY" {
+			t.Fatalf("new environment lookup: %s", k)
+		}
+	}
+	for _, limits := range [][2]int{{1, 2}, {1048574, 1048575}, {524288, 786432}} {
+		c, err := parse("-auto-compact=false", "-compact-target", strconv.Itoa(limits[0]), "-compact-trigger", strconv.Itoa(limits[1]))
+		if err != nil || c.AutoCompact || c.CompactTarget != limits[0] || c.CompactTrigger != limits[1] {
+			t.Fatalf("limits %v: %+v, %v", limits, c, err)
+		}
+	}
+	for _, limits := range [][2]int{{0, 2}, {-1, 2}, {1, 0}, {1, -1}, {1, 1}, {2, 1}, {1, 1048576}, {1, 1048577}} {
+		for _, auto := range []string{"true", "false"} {
+			_, err := parse("-auto-compact="+auto, "-compact-target", strconv.Itoa(limits[0]), "-compact-trigger", strconv.Itoa(limits[1]))
+			if err == nil || !strings.Contains(err.Error(), "0 < target < trigger < 1048576") {
+				t.Fatalf("accepted limits %v (auto %s): %v", limits, auto, err)
+			}
+		}
+	}
+	for _, flags := range [][]string{{"-compact"}, {"-compact-target", "1KiB"}, {"-compact-trigger", "1.5"}, {"-auto-compact=invalid"}} {
+		if _, err := parse(flags...); err == nil {
+			t.Fatalf("accepted flags %v", flags)
+		}
 	}
 }

@@ -122,6 +122,9 @@ func setup(t *testing.T, m Model, auth tools.Authorize, steps int) (*Agent, *ses
 	if err != nil {
 		t.Fatal(err)
 	}
+	if a.Compaction != DefaultCompactionOptions() {
+		t.Fatalf("unexpected compaction defaults: %+v", a.Compaction)
+	}
 	return a, s, dir
 }
 func TestHTTPRepairLoop(t *testing.T) {
@@ -928,5 +931,271 @@ func TestSkillNewSessionRefreshAndOldBodyIsLive(t *testing.T) {
 				t.Fatal(requests, recovered.Load())
 			}
 		})
+	}
+}
+
+func TestAutomaticCompactionLoopAndLargeAuditLog(t *testing.T) {
+	normal, summaries, auth := 0, 0, 0
+	var events []CompactionEvent
+	var store *session.Store
+	model := observingModel(func(_ context.Context, ms []deepseek.Message, defs []deepseek.ToolDefinition, text func(string)) (deepseek.Response, error) {
+		if len(store.Pending()) != 0 {
+			t.Fatal("request during pending batch")
+		}
+		if defs == nil {
+			summaries++
+			if text != nil {
+				t.Fatal("summary leaked to terminal")
+			}
+			return summaryResponse("historical facts; no continuing tool authorization"), nil
+		}
+		normal++
+		if sizeCheck(ms) != nil || !reflect.DeepEqual(ms[0], store.Load()[0]) {
+			t.Fatal("invalid normal effective view")
+		}
+		switch normal {
+		case 1:
+			if ms[len(ms)-1].Content != "next task" {
+				t.Fatal("pre-input preparation lost input")
+			}
+			res := response("read", "read", map[string]any{"path": "large"})
+			res.Message.ToolCalls = append(res.Message.ToolCalls, response("denied", "write", map[string]any{"path": "no", "content": "no"}).Message.ToolCalls[0])
+			return res, nil
+		case 2:
+			// The full completed batch grew beyond the trigger. It was safely
+			// covered, not split; both results remain in the audit log.
+			return summaryResponse(strings.Repeat("x", MaxMessages+1)), nil
+		default:
+			return summaryResponse("done"), nil
+		}
+	})
+	a, s, dir := setup(t, model, func(context.Context, deepseek.ToolCall) bool { auth++; return false }, 20)
+	store = s
+	a.Compaction.TargetBytes, a.Compaction.TriggerBytes = 8000, 12000
+	a.CompactionEvent = func(e CompactionEvent) { events = append(events, e) }
+	writeAgentFixture(t, filepath.Join(dir, "large"), strings.Repeat("x", 60000))
+	appendTurns(t, s, 4, 300000)
+	if sizeCheck(s.Load()) == nil {
+		t.Fatal("fixture is not over old full-log hard limit")
+	}
+	if err := a.RunTurn(context.Background(), "next task"); err != nil {
+		t.Fatal("large full history/stop response incorrectly failed", err)
+	}
+	if normal != 2 || summaries < 2 || auth != 1 || len(s.Pending()) != 0 {
+		t.Fatal(normal, summaries, auth, s.Pending())
+	}
+	history := s.Load()
+	found := false
+	for i, m := range history {
+		if len(m.ToolCalls) == 2 {
+			if history[i+1].ToolCallID != "read" || history[i+2].ToolCallID != "denied" ||
+				!strings.Contains(history[i+2].Content, "permission denied") {
+				t.Fatal("batch pairing/authorization changed")
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("batch not logged")
+	}
+	for i := 0; i < len(events); i += 2 {
+		if i+1 >= len(events) || events[i].State != "begin" || events[i+1].State != "success" ||
+			events[i+1].BeforeBytes <= events[i+1].AfterBytes || events[i+1].CoveredMessages <= 0 || events[i+1].Requests == 0 {
+			t.Fatal("invalid count-only events", events)
+		}
+	}
+	// Next input handles the oversized stop answer at a safe boundary.
+	if err := a.RunTurn(context.Background(), "again"); err != nil || normal != 3 {
+		t.Fatal("next turn did not handle oversized active view", err, normal)
+	}
+}
+
+func TestAutoFallbackAndFatalPreparation(t *testing.T) {
+	for _, mode := range []string{"network", "format", "overlimit", "disabled", "cancel", "disk"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			normal, summaries := 0, 0
+			var s *session.Store
+			a, store, dir := setup(t, observingModel(func(_ context.Context, ms []deepseek.Message, defs []deepseek.ToolDefinition, _ func(string)) (deepseek.Response, error) {
+				if defs != nil {
+					normal++
+					if sizeCheck(ms) != nil {
+						t.Fatal("fallback over hard limit")
+					}
+					return summaryResponse("done"), nil
+				}
+				summaries++
+				switch mode {
+				case "cancel":
+					cancel()
+					return summaryResponse("ignored"), errors.New("network after cancel")
+				case "disk":
+					s.Close()
+					return summaryResponse("summary"), nil
+				case "format":
+					return summaryResponse(""), nil
+				default:
+					return summaryResponse("partial"), errors.New("network")
+				}
+			}), nil, 20)
+			s = store
+			a.Compaction.TargetBytes, a.Compaction.TriggerBytes = 8000, 10000
+			n := 20000
+			if mode == "overlimit" || mode == "disabled" {
+				n = MaxMessages + 1
+			}
+			if mode == "disabled" {
+				a.Compaction.Auto = false
+			}
+			appendTurns(t, s, 1, n)
+			before := s.Load()
+			var events []CompactionEvent
+			a.CompactionEvent = func(e CompactionEvent) { events = append(events, e) }
+			err := a.RunTurn(ctx, "next")
+			if mode == "network" || mode == "format" {
+				if err != nil || normal != 1 || summaries != 1 || len(events) != 2 || events[1].State != "failure" {
+					t.Fatal("failed fallback or duplicate retry", err, normal, summaries, events)
+				}
+			} else {
+				if err == nil || normal != 0 || !reflect.DeepEqual(before, s.Load()) {
+					t.Fatal("fatal preparation continued/persisted user", err, normal)
+				}
+				if mode == "cancel" && !errors.Is(err, context.Canceled) {
+					t.Fatal("lost cancellation classification", err)
+				}
+				if mode == "disk" && (!errors.Is(err, ErrSessionPersistence) || !strings.Contains(err.Error(), "session persistence failed")) {
+					t.Fatal("lost disk classification", err)
+				}
+				if (mode == "overlimit" || mode == "disabled") && !errors.Is(err, ErrContextLimit) {
+					t.Fatal("lost hard-limit classification", err)
+				}
+				if mode == "disabled" && summaries != 0 {
+					t.Fatal("disabled auto called summary")
+				}
+			}
+			if s.LatestCompaction() != nil {
+				t.Fatal("failed summary published checkpoint")
+			}
+			if _, err := os.Stat(filepath.Join(dir, "no")); !os.IsNotExist(err) {
+				t.Fatal("side effect")
+			}
+		})
+	}
+}
+
+func TestOversizeToolBatchCompletesBeforePreparation(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto=%v", auto), func(t *testing.T) {
+			calls, summaries := 0, 0
+			var s *session.Store
+			a, store, dir := setup(t, observingModel(func(_ context.Context, ms []deepseek.Message, defs []deepseek.ToolDefinition, _ func(string)) (deepseek.Response, error) {
+				if len(s.Pending()) != 0 {
+					t.Fatal("compacted/requested with pending")
+				}
+				if defs == nil {
+					summaries++
+					return summaryResponse("all read results covered"), nil
+				}
+				calls++
+				if calls == 1 {
+					res := response("0", "read", map[string]any{"path": "escaped"})
+					for i := 1; i < 16; i++ {
+						res.Message.ToolCalls = append(res.Message.ToolCalls, response(fmt.Sprint(i), "read", map[string]any{"path": "escaped"}).Message.ToolCalls[0])
+					}
+					return res, nil
+				}
+				return summaryResponse("done"), nil
+			}), nil, 20)
+			s = store
+			a.Compaction.Auto = auto
+			writeAgentFixture(t, filepath.Join(dir, "escaped"), strings.Repeat("x", 50000)+strings.Repeat("\"", 10000))
+			err := a.RunTurn(context.Background(), "read batch")
+			if auto && err != nil || !auto && !errors.Is(err, ErrContextLimit) {
+				t.Fatal(err)
+			}
+			if len(s.Pending()) != 0 {
+				t.Fatal("batch incomplete")
+			}
+			for _, m := range s.Load() {
+				if m.Role == "tool" && (!strings.Contains(m.Content, "content") || strings.Contains(m.Content, "exceeds 1 MiB")) {
+					t.Fatal("full-log size suppressed real result")
+				}
+			}
+			if auto && (calls != 2 || summaries == 0) || !auto && (calls != 1 || summaries != 0) {
+				t.Fatal(calls, summaries)
+			}
+		})
+	}
+}
+
+func TestPostBatchAutomaticFailureAndCancellation(t *testing.T) {
+	for _, mode := range []string{"fallback", "cancel", "disk"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			normal, summaries := 0, 0
+			var s *session.Store
+			a, store, dir := setup(t, observingModel(func(_ context.Context, _ []deepseek.Message, defs []deepseek.ToolDefinition, _ func(string)) (deepseek.Response, error) {
+				if len(s.Pending()) != 0 {
+					t.Fatal("summary during tool batch")
+				}
+				if defs != nil {
+					normal++
+					if normal == 1 {
+						return response("read", "read", map[string]any{"path": "large"}), nil
+					}
+					return summaryResponse("done"), nil
+				}
+				summaries++
+				switch mode {
+				case "cancel":
+					cancel()
+					return summaryResponse("ignored"), nil
+				case "disk":
+					s.Close()
+					return summaryResponse("summary"), nil
+				default:
+					return summaryResponse("partial"), errors.New("network")
+				}
+			}), nil, 20)
+			s = store
+			a.Compaction.TargetBytes, a.Compaction.TriggerBytes = 8000, 12000
+			writeAgentFixture(t, filepath.Join(dir, "large"), strings.Repeat("x", 20000))
+			err := a.RunTurn(ctx, "read")
+			if mode == "fallback" {
+				if err != nil || normal != 2 {
+					t.Fatal("post-batch fallback failed", err, normal)
+				}
+			} else if normal != 1 || mode == "cancel" && !errors.Is(err, context.Canceled) ||
+				mode == "disk" && !errors.Is(err, ErrSessionPersistence) {
+				t.Fatal("fatal post-batch preparation continued", err, normal)
+			}
+			if summaries != 1 || len(s.Pending()) != 0 || s.Load()[3].ToolCallID != "read" || s.LatestCompaction() != nil {
+				t.Fatal("batch pairing or atomicity", summaries, s.Load())
+			}
+		})
+	}
+}
+
+func TestPendingAndCanceledPreparationHaveNoSideEffects(t *testing.T) {
+	a, s, _ := setup(t, observingModel(func(context.Context, []deepseek.Message, []deepseek.ToolDefinition, func(string)) (deepseek.Response, error) {
+		t.Fatal("called model from canceled/pending preparation")
+		return deepseek.Response{}, nil
+	}), nil, 20)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := s.Load()
+	if err := a.RunTurn(ctx, "x"); !errors.Is(err, context.Canceled) || !reflect.DeepEqual(before, s.Load()) {
+		t.Fatal(err)
+	}
+	if err := a.Compact(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	appendHistory(t, s, response("pending", "read", map[string]any{"path": "missing"}).Message)
+	before = s.Load()
+	if err := a.RunTurn(context.Background(), "x"); err == nil || !strings.Contains(err.Error(), "pending") ||
+		!reflect.DeepEqual(before, s.Load()) {
+		t.Fatal("pending turn changed log", err)
 	}
 }

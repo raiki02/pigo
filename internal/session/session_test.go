@@ -2,9 +2,11 @@ package session
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -48,6 +50,417 @@ func TestToolIDsScopedToAssistantBatch(t *testing.T) {
 	defer s.Close()
 	if len(s.Load()) != 6 || len(s.Pending()) != 0 {
 		t.Fatal("repeated IDs did not survive recovery")
+	}
+}
+
+func openCompactionTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := Open("", dir, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, dir
+}
+
+func appendTestMessages(t *testing.T, s *Store, messages ...deepseek.Message) {
+	t.Helper()
+	for _, m := range messages {
+		if err := s.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func compactionTestHistory() []deepseek.Message {
+	call := deepseek.ToolCall{ID: "reused", Type: "function", Function: deepseek.FunctionCall{Name: "read", Arguments: `{"path":"x"}`}}
+	return []deepseek.Message{
+		{Role: "system", Content: "original system\n规则"},
+		{Role: "user", Content: "first"},
+		{Role: "assistant", ToolCalls: []deepseek.ToolCall{call}},
+		{Role: "tool", ToolCallID: call.ID, Content: "first result"},
+		{Role: "assistant", ToolCalls: []deepseek.ToolCall{call}},
+		{Role: "tool", ToolCallID: call.ID, Content: "second result"},
+		{Role: "assistant", Content: "done"},
+	}
+}
+
+func TestCompactionRoundTripPreservesOriginalLog(t *testing.T) {
+	s, dir := openCompactionTestStore(t)
+	if s.LatestCompaction() != nil {
+		t.Fatal("new session has checkpoint")
+	}
+	history := compactionTestHistory()
+	appendTestMessages(t, s, history[:4]...)
+	original, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := Compaction{Version: 1, ThroughMessage: 4, Summary: "first summary"}
+	if err := s.AppendCompaction(first); err != nil {
+		t.Fatal(err)
+	}
+	first.Summary = "caller mutation"
+	snapshot := s.LatestCompaction()
+	if snapshot.Summary != "first summary" {
+		t.Fatal("append retained caller state")
+	}
+	snapshot.Version = 99
+	snapshot.ThroughMessage = 999
+	snapshot.Summary = "snapshot mutation"
+	if got := s.LatestCompaction(); got.Version != 1 || got.ThroughMessage != 4 || got.Summary != "first summary" {
+		t.Fatal("snapshot mutation changed store", got)
+	}
+	appendTestMessages(t, s, history[4:]...)
+	latest := Compaction{Version: 1, ThroughMessage: 6, Summary: "merged summary 中文"}
+	if err := s.AppendCompaction(latest); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(s.Load(), history) || len(s.Pending()) != 0 {
+		t.Fatal("checkpoint changed original history or pairing")
+	}
+	loaded := s.Load()
+	loaded[0].Content = "changed"
+	loaded[2].ToolCalls[0].ID = "changed"
+	if !reflect.DeepEqual(s.Load(), history) {
+		t.Fatal("Load is not a deep copy")
+	}
+	path := s.Path
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(log, original) {
+		t.Fatalf("original log prefix changed: %v", err)
+	}
+	var restoredMessages []deepseek.Message
+	var checkpoints int
+	for _, line := range bytes.Split(bytes.TrimSuffix(log, []byte("\n")), []byte("\n")) {
+		var rec record
+		if err := decode(line, &rec); err != nil {
+			t.Fatal(err)
+		}
+		switch rec.Type {
+		case "metadata":
+			if rec.Metadata.Version != 1 {
+				t.Fatal("metadata version changed")
+			}
+		case "message":
+			restoredMessages = append(restoredMessages, *rec.Message)
+		case "compaction":
+			checkpoints++
+		}
+	}
+	if checkpoints != 2 || !reflect.DeepEqual(restoredMessages, history) {
+		t.Fatal("checkpoint duplicated or replaced original message records")
+	}
+	reopened, err := Open(path, dir, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if !reflect.DeepEqual(reopened.Load(), history) || *reopened.LatestCompaction() != latest || reopened.Metadata.Model != "m" {
+		t.Fatal("checkpoint/history restore differs")
+	}
+	if _, err := Open(path, dir, "m"); err == nil {
+		t.Fatal("checkpoint session lost lock")
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("checkpoint session permissions: %v", err)
+	}
+}
+
+func TestAppendCompactionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		c        Compaction
+		count    int
+		previous bool
+		wantOK   bool
+	}{
+		{"zero version", Compaction{0, 2, "summary"}, 7, false, false},
+		{"unknown version", Compaction{2, 2, "summary"}, 7, false, false},
+		{"empty summary", Compaction{1, 2, ""}, 7, false, false},
+		{"invalid UTF8", Compaction{1, 2, string([]byte{0xff})}, 7, false, false},
+		{"NUL", Compaction{1, 2, "a\x00b"}, 7, false, false},
+		{"summary at byte limit", Compaction{1, 2, strings.Repeat("界", 10922) + "ab"}, 7, false, true},
+		{"summary above byte limit", Compaction{1, 2, strings.Repeat("界", 10923)}, 7, false, false},
+		{"negative count", Compaction{1, -1, "summary"}, 7, false, false},
+		{"zero count", Compaction{1, 0, "summary"}, 7, false, false},
+		{"system only", Compaction{1, 1, "summary"}, 7, false, false},
+		{"minimum count", Compaction{1, 2, "summary"}, 7, false, true},
+		{"all messages", Compaction{1, 7, "summary"}, 7, false, true},
+		{"future count", Compaction{1, 8, "summary"}, 7, false, false},
+		{"split first batch", Compaction{1, 3, "summary"}, 7, false, false},
+		{"split reused ID batch", Compaction{1, 5, "summary"}, 7, false, false},
+		{"between reused ID batches", Compaction{1, 4, "summary"}, 7, false, true},
+		{"global pending in suffix", Compaction{1, 2, "summary"}, 3, false, false},
+		{"global pending at boundary", Compaction{1, 3, "summary"}, 3, false, false},
+		{"repeated boundary", Compaction{1, 4, "summary"}, 7, true, false},
+		{"backward boundary", Compaction{1, 2, "summary"}, 7, true, false},
+		{"forward boundary", Compaction{1, 6, "summary"}, 7, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			appendTestMessages(t, s, compactionTestHistory()[:tc.count]...)
+			if tc.previous {
+				if err := s.AppendCompaction(Compaction{1, 4, "previous"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(s.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := s.LatestCompaction()
+			err = s.AppendCompaction(tc.c)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("AppendCompaction: %v, want success %v", err, tc.wantOK)
+			}
+			if !tc.wantOK {
+				after, err := os.ReadFile(s.Path)
+				if err != nil || !bytes.Equal(before, after) || !reflect.DeepEqual(old, s.LatestCompaction()) || s.failed {
+					t.Fatalf("validation failure changed disk/state: %v", err)
+				}
+			}
+			// Every accepted boundary/summary must also pass replay validation.
+			path := s.Path
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path, dir, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if tc.wantOK && *reopened.LatestCompaction() != tc.c {
+				t.Fatal("checkpoint failed to round-trip")
+			}
+		})
+	}
+}
+
+func TestCompactionReplayAtOriginalPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		position, through int
+	}{
+		{"future messages cannot legitimize boundary", 2, 4},
+		{"future completion cannot clear global pending suffix", 3, 2},
+		{"future completion cannot clear pending prefix", 3, 3},
+		{"future reused ID completion cannot clear pending", 5, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			history := compactionTestHistory()
+			appendTestMessages(t, s, history[:tc.position]...)
+			// Bypass AppendCompaction to inject a complete invalid disk record.
+			c := Compaction{1, tc.through, "invalid at creation"}
+			if err := s.write(record{Type: "compaction", Compaction: &c}); err != nil {
+				t.Fatal(err)
+			}
+			appendTestMessages(t, s, history[tc.position:]...)
+			if _, err := validate(s.Load()); err != nil || len(s.Pending()) != 0 {
+				t.Fatal("test requires valid, complete final history")
+			}
+			path := s.Path
+			s.Close()
+			if restored, err := Open(path, dir, "m"); err == nil {
+				restored.Close()
+				t.Fatal("future messages legitimized invalid checkpoint")
+			}
+		})
+	}
+}
+
+func TestMalformedCompactionRecords(t *testing.T) {
+	for _, payload := range []string{
+		`{"type":"compaction"}`,
+		`{"type":"compaction","compaction":null}`,
+		`{"type":"compaction","compaction":{}}`,
+		`{"type":"compaction","compaction":{"version":99,"through_message":2,"summary":"s"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":""}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"a\u0000b"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"` + string([]byte{0xff}) + `"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"` + strings.Repeat("a", (32<<10)+1) + `"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":0,"summary":"s"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2.5,"summary":"s"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"s","extra":true}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"s"},"message":null}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"s"},"metadata":{}}`,
+		`{"type":"message","message":{"role":"user","content":"x"},"compaction":null}`,
+		`{"type":"message","message":{"role":"user","content":"x"},"compaction":{"version":1,"through_message":2,"summary":"s"}}`,
+		`{"type":"metadata","metadata":{},"compaction":null}`,
+		`{"type":"unknown","compaction":{"version":1,"through_message":2,"summary":"s"}}`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":2,"summary":"s"}} {}`,
+		`{"type":"compaction","compaction":`,
+	} {
+		t.Run(payload[:min(len(payload), 100)], func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			appendTestMessages(t, s, compactionTestHistory()[:2]...)
+			path := s.Path
+			s.Close()
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			log := append(before, []byte(payload+"\n")...)
+			// A valid later record must not hide middle corruption either.
+			log = append(log, []byte("{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n")...)
+			if err := os.WriteFile(path, log, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if restored, err := Open(path, dir, "m"); err == nil {
+				restored.Close()
+				t.Fatal("accepted malformed checkpoint record")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(log, after) {
+				t.Fatalf("complete corruption modified log: %v", err)
+			}
+			st, err := os.Stat(path)
+			if err != nil || st.Mode().Perm() != 0755 {
+				t.Fatalf("invalid checkpoint changed permissions: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompactionReplayRejectsNonadvancingBoundaries(t *testing.T) {
+	for _, through := range []int{2, 4, 5} {
+		t.Run(string(rune('0'+through)), func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			appendTestMessages(t, s, compactionTestHistory()...)
+			if err := s.AppendCompaction(Compaction{1, 4, "first"}); err != nil {
+				t.Fatal(err)
+			}
+			c := Compaction{1, through, "invalid"}
+			if err := s.write(record{Type: "compaction", Compaction: &c}); err != nil {
+				t.Fatal(err)
+			}
+			path := s.Path
+			s.Close()
+			if restored, err := Open(path, dir, "m"); err == nil {
+				restored.Close()
+				t.Fatal("accepted backward, repeated, or split boundary")
+			}
+		})
+	}
+}
+
+func TestCompactionTrailingRecovery(t *testing.T) {
+	for _, tail := range []string{
+		`{"type":"compaction","compaction":`,
+		`{"type":"compaction","compaction":{"version":1,"through_message":6,"summary":"complete JSON without newline"}}`,
+	} {
+		t.Run(tail, func(t *testing.T) {
+			s, dir := openCompactionTestStore(t)
+			history := compactionTestHistory()
+			appendTestMessages(t, s, history...)
+			c := Compaction{1, 4, "last durable"}
+			if err := s.AppendCompaction(c); err != nil {
+				t.Fatal(err)
+			}
+			path := s.Path
+			s.Close()
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, append(append([]byte(nil), before...), []byte(tail)...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := Open(path, dir, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			if len(restored.Warnings) != 1 || *restored.LatestCompaction() != c || !reflect.DeepEqual(restored.Load(), history) {
+				t.Fatal("incomplete checkpoint recovery changed history/checkpoint")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("incomplete checkpoint was not truncated: %v", err)
+			}
+			if err := restored.AppendCompaction(Compaction{1, 6, "after recovery"}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCompactionWriteAndSyncFailuresLeaveMemoryUnchanged(t *testing.T) {
+	for _, kind := range []string{"write", "sync", "closed"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _ := openCompactionTestStore(t)
+			appendTestMessages(t, s, compactionTestHistory()...)
+			if err := s.AppendCompaction(Compaction{1, 4, "previous"}); err != nil {
+				t.Fatal(err)
+			}
+			old, history := s.LatestCompaction(), s.Load()
+			switch kind {
+			case "write":
+				if err := s.file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "sync":
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				defer writer.Close()
+				original := s.file
+				defer original.Close()
+				// A small pipe write succeeds, but Sync cannot succeed on a pipe.
+				s.file = writer
+			case "closed":
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.AppendCompaction(Compaction{1, 6, "must not publish"}); err == nil {
+				t.Fatal("accepted persistence failure")
+			}
+			if !reflect.DeepEqual(old, s.LatestCompaction()) || !reflect.DeepEqual(history, s.Load()) {
+				t.Fatal("failed persistence changed memory")
+			}
+			if kind != "closed" && !s.failed {
+				t.Fatal("write/Sync failure did not poison store")
+			}
+			if err := s.AppendCompaction(Compaction{1, 7, "retry"}); err == nil {
+				t.Fatal("accepted checkpoint after failure/close")
+			}
+			if err := s.Append(deepseek.Message{Role: "user", Content: "retry"}); err == nil {
+				t.Fatal("accepted message after failure/close")
+			}
+		})
+	}
+}
+
+func TestCompactionRecordMetadataExclusivity(t *testing.T) {
+	s, dir := openCompactionTestStore(t)
+	path := s.Path
+	metadata := s.Metadata
+	s.Close()
+	b, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range []string{`,"compaction":null`, `,"message":null`, `,"compaction":{}`} {
+		log := []byte(`{"type":"metadata","metadata":` + string(b) + extra + "}\n")
+		if err := os.WriteFile(path, log, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if restored, err := Open(path, dir, "m"); err == nil {
+			restored.Close()
+			t.Fatal("accepted mixed initial metadata")
+		}
 	}
 }
 

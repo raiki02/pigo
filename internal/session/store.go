@@ -9,13 +9,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"pigo/internal/deepseek"
 )
 
 const Version = 1
+
+// Compaction covers the first ThroughMessage original messages. The count is
+// also the starting index of the retained suffix; it is not a message ID.
+type Compaction struct {
+	Version        int    `json:"version"`
+	ThroughMessage int    `json:"through_message"`
+	Summary        string `json:"summary"`
+}
 
 type Metadata struct {
 	Version int    `json:"version"`
@@ -23,17 +33,58 @@ type Metadata struct {
 	Model   string `json:"model"`
 }
 type record struct {
-	Type     string            `json:"type"`
-	Metadata *Metadata         `json:"metadata,omitempty"`
-	Message  *deepseek.Message `json:"message,omitempty"`
+	Type       string            `json:"type"`
+	Metadata   *Metadata         `json:"metadata,omitempty"`
+	Message    *deepseek.Message `json:"message,omitempty"`
+	Compaction *Compaction       `json:"compaction,omitempty"`
 }
+
+func (r *record) UnmarshalJSON(b []byte) error {
+	// Check field presence, not just non-nil pointers: mixed records with an
+	// explicit null payload are invalid too.
+	type plain record
+	var decoded plain
+	if err := decode(b, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return err
+	}
+	for _, field := range []string{"metadata", "message", "compaction"} {
+		_, present := fields[field]
+		if present != (decoded.Type == field) {
+			return errors.New("invalid or mixed session record fields")
+		}
+	}
+	switch decoded.Type {
+	case "metadata":
+		if decoded.Metadata == nil {
+			return errors.New("missing metadata")
+		}
+	case "message":
+		if decoded.Message == nil {
+			return errors.New("missing message")
+		}
+	case "compaction":
+		if decoded.Compaction == nil {
+			return errors.New("missing compaction")
+		}
+	default:
+		return errors.New("unknown session record type")
+	}
+	*r = record(decoded)
+	return nil
+}
+
 type Store struct {
-	file     *os.File
-	Path     string
-	Metadata Metadata
-	Warnings []string
-	messages []deepseek.Message
-	failed   bool
+	file       *os.File
+	Path       string
+	Metadata   Metadata
+	Warnings   []string
+	messages   []deepseek.Message
+	compaction *Compaction
+	failed     bool
 }
 
 func Open(path, workdir, model string) (*Store, error) {
@@ -161,19 +212,32 @@ func (s *Store) load(root string) error {
 			return err
 		}
 		var rec record
+		// encoding/json otherwise silently replaces invalid UTF-8 bytes.
+		if !utf8.Valid(line) {
+			return fmt.Errorf("corrupt session line %d: invalid UTF-8", n+1)
+		}
 		if err = decode(line, &rec); err != nil {
 			return fmt.Errorf("corrupt session line %d: %w", n+1, err)
 		}
 		if n == 0 {
-			if rec.Type != "metadata" || rec.Metadata == nil || rec.Message != nil || rec.Metadata.Version != Version || rec.Metadata.Workdir != root || rec.Metadata.Model == "" {
+			if rec.Type != "metadata" || rec.Metadata.Version != Version || rec.Metadata.Workdir != root || rec.Metadata.Model == "" {
 				return errors.New("invalid session metadata/version or workdir mismatch")
 			}
 			s.Metadata = *rec.Metadata
 		} else {
-			if rec.Type != "message" || rec.Message == nil || rec.Metadata != nil {
-				return errors.New("invalid message record")
+			switch rec.Type {
+			case "message":
+				s.messages = append(s.messages, *rec.Message)
+			case "compaction":
+				// Validate against history at this record's position. Later tool
+				// results must not make a checkpoint created with pending calls valid.
+				if err := s.validateCompaction(*rec.Compaction); err != nil {
+					return fmt.Errorf("invalid compaction at session line %d: %w", n+1, err)
+				}
+				s.compaction = rec.Compaction
+			default:
+				return errors.New("invalid session record after metadata")
 			}
-			s.messages = append(s.messages, *rec.Message)
 		}
 		offset += int64(len(line))
 		line = nil
@@ -237,6 +301,65 @@ func clone(ms []deepseek.Message) []deepseek.Message {
 	return out
 }
 func (s *Store) Load() []deepseek.Message { return clone(s.messages) }
+
+// LatestCompaction returns an independent snapshot, or nil when none exists.
+func (s *Store) LatestCompaction() *Compaction {
+	if s.compaction == nil {
+		return nil
+	}
+	c := *s.compaction
+	return &c
+}
+
+func (s *Store) validateCompaction(c Compaction) error {
+	if c.Version != 1 {
+		return errors.New("unsupported compaction version")
+	}
+	if c.Summary == "" || !utf8.ValidString(c.Summary) || strings.ContainsRune(c.Summary, '\x00') || len(c.Summary) > 32<<10 {
+		return errors.New("invalid compaction summary")
+	}
+	if c.ThroughMessage <= 1 || c.ThroughMessage > len(s.messages) {
+		return errors.New("compaction boundary outside existing messages")
+	}
+	if s.compaction != nil && c.ThroughMessage <= s.compaction.ThroughMessage {
+		return errors.New("compaction boundary must strictly advance")
+	}
+	pending, err := validate(s.messages)
+	if err != nil {
+		return err
+	}
+	if len(pending) != 0 {
+		return errors.New("cannot compact with pending tool calls")
+	}
+	pending, err = validate(s.messages[:c.ThroughMessage])
+	if err != nil {
+		return err
+	}
+	if len(pending) != 0 {
+		return errors.New("compaction boundary splits a tool batch")
+	}
+	if c.ThroughMessage < len(s.messages) && s.messages[c.ThroughMessage].Role == "tool" {
+		return errors.New("compaction suffix starts with an orphan tool result")
+	}
+	return nil
+}
+
+// AppendCompaction preserves the original history and publishes the checkpoint
+// only after its complete record has been written and synced.
+func (s *Store) AppendCompaction(c Compaction) error {
+	if s.failed || s.file == nil {
+		return errors.New("session is closed or failed")
+	}
+	if err := s.validateCompaction(c); err != nil {
+		return err
+	}
+	if err := s.write(record{Type: "compaction", Compaction: &c}); err != nil {
+		return err
+	}
+	s.compaction = &c
+	return nil
+}
+
 func (s *Store) Pending() []deepseek.ToolCall {
 	p, _ := validate(s.messages)
 	return append([]deepseek.ToolCall(nil), p...)

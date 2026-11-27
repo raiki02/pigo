@@ -18,6 +18,8 @@ type Config struct {
 	APIKey                                   string `json:"-"`
 	Yes                                      bool
 	MaxSteps                                 int
+	AutoCompact                              bool
+	CompactTrigger, CompactTarget            int
 	RequestTimeout, BashTimeout              time.Duration
 }
 
@@ -39,6 +41,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	f.StringVar(&c.BaseURL, "base-url", env("DEEPSEEK_BASE_URL", "https://api.deepseek.com"), "API base URL")
 	f.BoolVar(&c.Yes, "yes", false, "authorize side effects")
 	f.IntVar(&c.MaxSteps, "max-steps", 20, "requests per turn")
+	f.BoolVar(&c.AutoCompact, "auto-compact", true, "automatically compact context before requests")
+	f.IntVar(&c.CompactTrigger, "compact-trigger", 786432, "compaction trigger bytes (messages JSON plus tools JSON)")
+	f.IntVar(&c.CompactTarget, "compact-target", 524288, "compaction target bytes (messages JSON plus tools JSON)")
 	f.DurationVar(&c.RequestTimeout, "request-timeout", 120*time.Second, "request timeout")
 	f.DurationVar(&c.BashTimeout, "bash-timeout", 60*time.Second, "bash timeout")
 	if err := f.Parse(args); err != nil {
@@ -49,6 +54,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	if c.MaxSteps <= 0 || c.RequestTimeout <= 0 || c.BashTimeout <= 0 || c.BashTimeout > 300*time.Second {
 		return c, errors.New("invalid limits or timeout (bash maximum 300s)")
+	}
+	if c.CompactTarget <= 0 || c.CompactTarget >= c.CompactTrigger || c.CompactTrigger >= 1048576 {
+		return c, errors.New("compaction budgets require 0 < target < trigger < 1048576 bytes")
 	}
 	if strings.TrimSpace(c.Model) == "" {
 		return c, errors.New("model is empty")
