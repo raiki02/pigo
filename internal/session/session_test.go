@@ -8,10 +8,164 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"pigo/internal/deepseek"
 )
+
+func TestNavigationListReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	if list, err := List(dir); err != nil || len(list) != 0 {
+		t.Fatalf("missing directory: %v %v", list, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".pigo")); !os.IsNotExist(err) {
+		t.Fatal("list created directory")
+	}
+	s, err := Open("", dir, "saved-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	first := "第一句话\n第二行\t🙂"
+	appendTestMessages(t, s, deepseek.Message{Role: "system", Content: "system"}, deepseek.Message{Role: "user", Content: first}, deepseek.Message{Role: "assistant", Content: "answer"}, deepseek.Message{Role: "user", Content: "later"})
+	empty := filepath.Join(filepath.Dir(s.Path), "z-empty.jsonl")
+	broken := filepath.Join(filepath.Dir(s.Path), "y-broken.jsonl")
+	tail := filepath.Join(filepath.Dir(s.Path), "x-tail.jsonl")
+	for path, data := range map[string][]byte{empty: nil, broken: []byte("broken\n"), tail: []byte(`{"partial"`)} {
+		if err := os.WriteFile(path, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.Chmod(s.Path, 0644)
+	before, _ := os.ReadFile(s.Path)
+	list, err := List(dir)
+	if err != nil || len(list) != 4 {
+		t.Fatalf("list=%+v err=%v", list, err)
+	}
+	if list[0].Path != empty || list[1].Path != broken || list[1].Err == nil || list[2].Path != tail || list[2].Err != nil || list[2].HasUser {
+		t.Fatalf("order/individual failures: %+v", list)
+	}
+	if got := list[3]; got.Err != nil || !got.HasUser || got.FirstUser != first {
+		t.Fatalf("preview=%+v", got)
+	}
+	after, _ := os.ReadFile(s.Path)
+	st, _ := os.Stat(s.Path)
+	if !bytes.Equal(before, after) || st.Mode().Perm() != 0644 {
+		t.Fatal("list mutated locked log")
+	}
+	for _, path := range []string{tail, empty} {
+		st, _ := os.Stat(path)
+		if st.Mode().Perm() != 0644 {
+			t.Fatal("list changed permissions")
+		}
+	}
+}
+
+func TestNavigationResolveAndExisting(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing", "missing.jsonl")
+	if s, err := OpenExisting(missing, dir); err == nil {
+		s.Close()
+		t.Fatal("missing target accepted")
+	}
+	if _, err := os.Stat(filepath.Dir(missing)); !os.IsNotExist(err) {
+		t.Fatal("existing-only created parent")
+	}
+	s, err := Open("", dir, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := s.Path
+	id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	for _, name := range []string{id, id + ".jsonl"} {
+		if got, err := ResolveSession(dir, name); err != nil || got != path {
+			t.Fatalf("resolve %q: %q %v", name, got, err)
+		}
+	}
+	if other, err := OpenExisting(path, dir); err == nil {
+		other.Close()
+		t.Fatal("lock bypassed")
+	}
+	s.Close()
+	restored, err := OpenExisting(path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored.Close()
+	for _, name := range []string{"", ".", "..", ".jsonl", "../escape", "a/b", `a\b`, "absent"} {
+		if _, err := ResolveSession(dir, name); err == nil {
+			t.Fatalf("accepted ID %q", name)
+		}
+	}
+	base := filepath.Dir(path)
+	os.Symlink(path, filepath.Join(base, "link.jsonl"))
+	os.Mkdir(filepath.Join(base, "directory.jsonl"), 0700)
+	if err := syscall.Mkfifo(filepath.Join(base, "fifo.jsonl"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(base, "empty.jsonl"), nil, 0600)
+	for _, name := range []string{"link", "directory", "fifo"} {
+		if _, err := ResolveSession(dir, name); err == nil {
+			t.Fatalf("accepted nonregular %q", name)
+		}
+		if s, err := OpenExisting(filepath.Join(base, name+".jsonl"), dir); err == nil {
+			s.Close()
+			t.Fatalf("opened nonregular %q", name)
+		}
+	}
+	if s, err := OpenExisting(filepath.Join(base, "empty.jsonl"), dir); err == nil {
+		s.Close()
+		t.Fatal("opened empty file")
+	}
+	other := t.TempDir()
+	os.Symlink(filepath.Join(dir, ".pigo"), filepath.Join(other, ".pigo"))
+	if _, err := List(other); err == nil {
+		t.Fatal("accepted symlink directory")
+	}
+}
+
+func TestNavigationPreviewTailAndDecodeBounds(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open("", dir, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := s.Path
+	if err := s.Append(deepseek.Message{Role: "system", Content: "system"}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	prefix, _ := os.ReadFile(path)
+	for _, tc := range []struct {
+		name string
+		tail []byte
+		bad  bool
+	}{
+		{"incomplete user", []byte(`{"type":"message","message":{"role":"user","content":"partial"}}`), false},
+		{"invalid UTF8", []byte("{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"\xff\"}}\n"), true},
+		{"duplicate field", []byte("{\"type\":\"message\",\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n"), true},
+		{"oversize", bytes.Repeat([]byte("x"), (32<<20)+1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := append(append([]byte(nil), prefix...), tc.tail...)
+			if err := os.WriteFile(path, before, 0644); err != nil {
+				t.Fatal(err)
+			}
+			os.Chmod(path, 0644)
+			st, _ := os.Stat(path)
+			list, err := List(dir)
+			if err != nil || len(list) != 1 || (list[0].Err != nil) != tc.bad || list[0].HasUser {
+				t.Fatalf("list=%+v err=%v", list, err)
+			}
+			after, _ := os.ReadFile(path)
+			now, _ := os.Stat(path)
+			if !bytes.Equal(before, after) || now.Mode() != st.Mode() || !now.ModTime().Equal(st.ModTime()) {
+				t.Fatal("preview changed log/tail/permissions/mtime")
+			}
+		})
+	}
+}
 
 func TestToolIDsScopedToAssistantBatch(t *testing.T) {
 	dir := t.TempDir()

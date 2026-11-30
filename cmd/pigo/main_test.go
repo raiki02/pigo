@@ -845,6 +845,413 @@ func envFor(url string) func(string) string {
 		return map[string]string{"DEEPSEEK_API_KEY": "fake", "DEEPSEEK_BASE_URL": url}[k]
 	}
 }
+
+func navigationID(path string) string {
+	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+}
+
+func defaultAwaitingSession(t *testing.T, dir, plan string) string {
+	t.Helper()
+	source := seedAwaitingPlan(t, dir, false, plan)
+	dest, err := session.Open("", dir, "placeholder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := dest.Path
+	dest.Close()
+	if err := os.Rename(source, path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCLINavigationPreservesPlansAndPreference(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := defaultAwaitingSession(t, dir, "old pending plan")
+	targetPath := defaultAwaitingSession(t, dir, "target pending plan")
+	before, _ := os.ReadFile(oldPath)
+	var requests []deepseek.Request
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req deepseek.Request
+		json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		requests = append(requests, req)
+		mu.Unlock()
+		stop(w)
+	}))
+	defer srv.Close()
+	input := "/new\n/mode\n/resume " + navigationID(oldPath) + "\n/mode\n/new\n/resume --session " + navigationID(targetPath) + "\n/mode\n/execute\nnext task\n/exit\n"
+	var out, errout bytes.Buffer
+	code := run([]string{"-workdir", dir, "-session", oldPath, "-mode", "execute", "-model", "startup", "-yes", "-auto-compact=false"},
+		strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+	mu.Lock()
+	defer mu.Unlock()
+	if code != 0 || len(requests) != 2 || strings.Count(errout.String(), "old pending plan") != 2 ||
+		!strings.Contains(errout.String(), "target pending plan") ||
+		strings.Count(out.String(), "mode=execute phase=awaiting_approval") != 2 ||
+		!strings.Contains(out.String(), "mode=execute phase=ready") {
+		t.Fatal(code, len(requests), out.String(), errout.String())
+	}
+	if !strings.Contains(requests[0].Messages[0].Content, "phase=executing,") ||
+		!strings.Contains(requests[0].Messages[len(requests[0].Messages)-1].Content, "target pending plan") ||
+		!strings.Contains(requests[1].Messages[0].Content, "phase=direct_executing,") ||
+		requests[0].Model != "fixture-model" {
+		t.Fatal("approval/preference/model lost", requests)
+	}
+	after, _ := os.ReadFile(oldPath)
+	if !bytes.Equal(before, after) {
+		t.Fatal("switching canceled or rewrote the old pending plan")
+	}
+	for _, path := range []string{oldPath, targetPath} {
+		s := openCLISession(t, dir, path)
+		want := session.PhaseAwaitingApproval
+		if path == targetPath {
+			want = session.PhaseFinished
+		}
+		if s.LatestWorkflow().Phase != want {
+			t.Fatal("wrong workflow", s.LatestWorkflow())
+		}
+	}
+}
+
+func TestCLINavigationDeepWikiCallbacksAndLockRelease(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(t.TempDir(), "old.jsonl")
+	target, err := session.Open("", dir, "target-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPath := target.Path
+	target.Close()
+	fake := &cliFakeDeepWiki{}
+	constructed := 0
+	var calls atomic.Int32
+	var oldUnlocked, targetUnlocked atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req deepseek.Request
+		json.NewDecoder(r.Body).Decode(&req)
+		last := req.Messages[len(req.Messages)-1]
+		if requestTool(req, "w") == nil {
+			if !fake.ready {
+				t.Error("switch closed the process remote client")
+			}
+			for path, observed := range map[string]*atomic.Bool{oldPath: &oldUnlocked, targetPath: &targetUnlocked} {
+				// The original external session must unlock on first /new;
+				// the default target must unlock on the final /new.
+				if path == targetPath && !strings.Contains(last.Content, "third") {
+					continue
+				}
+				s, err := session.OpenExisting(path, dir)
+				if err != nil {
+					t.Error("inactive store remains locked", path, err)
+				} else {
+					observed.Store(true)
+					s.Close()
+				}
+			}
+			sendTool(w, "deepwiki_read_wiki_structure", `{"repoName":"owner/repo"}`)
+		} else {
+			stop(w)
+		}
+	}))
+	defer srv.Close()
+	input := "/new\nfirst\ny\n/resume --session " + navigationID(targetPath) + "\nsecond\nn\n/new\nthird\ny\n/exit\n"
+	var out, errout bytes.Buffer
+	code := runWithDeepWikiFactory([]string{"-workdir", dir, "-session", oldPath, "-deepwiki"},
+		strings.NewReader(input), &out, &errout, envFor(srv.URL), nil,
+		func(time.Duration) DeepWikiLifecycle { constructed++; return fake })
+	if code != 0 || constructed != 1 || fake.initializes != 1 || fake.closes != 1 || fake.calls != 2 || calls.Load() != 6 ||
+		!oldUnlocked.Load() || !targetUnlocked.Load() ||
+		strings.Count(errout.String(), "sending to DeepWiki:") != 3 ||
+		!strings.Contains(errout.String(), "permission_denied") {
+		t.Fatal(code, constructed, fake, calls.Load(), out.String(), errout.String())
+	}
+	list, err := session.List(dir)
+	if err != nil || len(list) != 3 {
+		t.Fatal(list, err)
+	}
+	for _, item := range list {
+		store := openCLISession(t, dir, item.Path)
+		if len(store.Pending()) != 0 {
+			t.Fatal("unpaired remote calls after navigation")
+		}
+	}
+}
+
+func TestCLINavigationInterruptedTarget(t *testing.T) {
+	dir := t.TempDir()
+	target, err := session.Open("", dir, "interrupted-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []deepseek.Message{
+		{Role: "system", Content: "original system"},
+		{Role: "user", Content: "original task"},
+		{Role: "assistant", ToolCalls: []deepseek.ToolCall{{ID: "pending", Type: "function", Function: deepseek.FunctionCall{Name: "write", Arguments: `{"path":"must-not-exist","content":"x"}`}}}},
+	} {
+		if err := target.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := target.Path
+	target.Close()
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var req deepseek.Request
+		json.NewDecoder(r.Body).Decode(&req)
+		result := requestTool(req, "pending")
+		if result == nil || !strings.Contains(result.Content, "interrupted") || req.Model != "interrupted-model" {
+			t.Error("pending history was replayed/lost", req)
+		}
+		stop(w)
+	}))
+	defer srv.Close()
+	var out, errout bytes.Buffer
+	input := "/resume " + navigationID(path) + "\nnext\n/exit\n"
+	code := run([]string{"-workdir", dir, "-yes"}, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+	if code != 0 || requests.Load() != 1 {
+		t.Fatal(code, requests.Load(), errout.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "must-not-exist")); !os.IsNotExist(err) {
+		t.Fatal("pending tool was replayed")
+	}
+}
+
+func TestCLINavigationStructuredHistoryAndModels(t *testing.T) {
+	for _, compacted := range []bool{false, true} {
+		t.Run(fmt.Sprint(compacted), func(t *testing.T) {
+			dir := t.TempDir()
+			target, err := session.Open("", dir, "target-model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			history := []deepseek.Message{
+				{Role: "system", Content: "saved system"},
+				{Role: "user", Content: "first\n用户\x1b[2J"},
+				{Role: "assistant", ToolCalls: []deepseek.ToolCall{{ID: "saved-call", Type: "function", Function: deepseek.FunctionCall{Name: "read", Arguments: `{"path":"README.md"}`}}}},
+				{Role: "tool", ToolCallID: "saved-call", Content: "saved result"},
+				{Role: "assistant", Content: "old answer"},
+			}
+			for _, m := range history {
+				if err := target.Append(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if compacted {
+				if err := target.AppendCompaction(session.Compaction{Version: 1, ThroughMessage: 4, Summary: "saved summary"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			targetPath := target.Path
+			target.Close()
+			os.WriteFile(filepath.Join(dir, "README.md"), []byte("initial context"), 0600)
+			external := filepath.Join(t.TempDir(), "external.jsonl")
+			var requests []deepseek.Request
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req deepseek.Request
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				requests = append(requests, req)
+				n := len(requests)
+				mu.Unlock()
+				if n == 1 {
+					// /new must regenerate context, while /resume uses the snapshot.
+					if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("refreshed context"), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				stop(w)
+			}))
+			defer srv.Close()
+			id := navigationID(targetPath)
+			input := "external task\n/list\n/new\nnew task\n/resume " + id + "\n/list\n/resume --session " + id + ".jsonl\ncontinued task\n/exit\n"
+			var out, errout bytes.Buffer
+			code := run([]string{"-workdir", dir, "-session", external, "-model", "startup-model", "-auto-compact=false"},
+				strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+			mu.Lock()
+			defer mu.Unlock()
+			if code != 0 || len(requests) != 3 {
+				t.Fatal(code, len(requests), errout.String())
+			}
+			for i, want := range []string{"startup-model", "startup-model", "target-model"} {
+				if requests[i].Model != want {
+					t.Errorf("request %d model=%s want=%s", i, requests[i].Model, want)
+				}
+			}
+			if !strings.Contains(requests[0].Messages[0].Content, "initial context") ||
+				!strings.Contains(requests[1].Messages[0].Content, "refreshed context") {
+				t.Fatal("new session did not refresh project context")
+			}
+			resumed := requests[2]
+			checkRequestSystem(t, resumed.Messages[0], history[0], "auto_active")
+			if compacted {
+				if len(resumed.Messages) != 4 || !strings.Contains(resumed.Messages[1].Content, "saved summary") ||
+					!reflect.DeepEqual(resumed.Messages[2], history[4]) {
+					t.Fatal("lost checkpoint", resumed.Messages)
+				}
+			} else if !reflect.DeepEqual(resumed.Messages[1:len(history)], history[1:]) || len(resumed.Messages) != len(history)+1 {
+				t.Fatal("history was not restored structurally", resumed.Messages)
+			}
+			if resumed.Messages[len(resumed.Messages)-1].Content != "continued task" {
+				t.Fatal("navigation became a model prompt")
+			}
+			display := out.String()
+			if !strings.Contains(display, "* "+boundedTerminalString(id)) ||
+				!strings.Contains(display, boundedTerminalString(history[1].Content)) ||
+				!strings.Contains(display, "Already in session:") ||
+				strings.Contains(display, "external task") || strings.ContainsRune(display, '\x1b') {
+				t.Fatal("invalid list/self resume output", display)
+			}
+			list, err := session.List(dir)
+			if err != nil || len(list) != 2 {
+				t.Fatal(list, err)
+			}
+			for _, item := range list {
+				store := openCLISession(t, dir, item.Path)
+				if item.Path == targetPath {
+					if len(store.Load()) != len(history)+2 {
+						t.Fatal("target log not appended", store.Load())
+					}
+				} else {
+					ms := store.Load()
+					if len(ms) != 3 || ms[1].Content != "new task" || ms[0].Content == requests[0].Messages[0].Content {
+						t.Fatal("new log not independent", ms)
+					}
+				}
+			}
+			old := openCLISession(t, dir, external)
+			if ms := old.Load(); len(ms) != 3 || ms[1].Content != "external task" {
+				t.Fatal("external startup path changed", ms)
+			}
+		})
+	}
+}
+
+func TestCLINavigationCommandsNoRequestsAndSafeList(t *testing.T) {
+	dir := t.TempDir()
+	target, err := session.Open("", dir, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	safePath := target.Path
+	target.Close()
+	path := filepath.Join(filepath.Dir(safePath), "unsafe\x1b[2J.jsonl")
+	if err := os.Rename(safePath, path); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(filepath.Dir(path), "broken.jsonl")
+	os.WriteFile(broken, []byte("broken\n"), 0600)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); stop(w) }))
+	defer srv.Close()
+	input := "/new extra\n/list extra\n/resume\n/resume --session\n/resume a b\n/resume --session a extra\n/list\n/new\n/list\n/help\n/exit\n"
+	var out, errout bytes.Buffer
+	code := run([]string{"-workdir", dir, "-session", path}, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil)
+	if code != 0 || requests.Load() != 0 || strings.Count(errout.String(), "Usage:") != 6 {
+		t.Fatal(code, requests.Load(), out.String(), errout.String())
+	}
+	if !strings.Contains(out.String(), boundedTerminalString(navigationID(path))) ||
+		!strings.Contains(out.String(), "(no user messages)") || !strings.Contains(out.String(), "[unreadable:") ||
+		strings.ContainsRune(out.String(), '\x1b') {
+		t.Fatal("unsafe/incomplete list", out.String())
+	}
+	openCLISession(t, dir, path)
+	if len(boundedTerminalString(strings.Repeat("🙂\n", 2000))) > 2100 {
+		t.Fatal("unbounded preview")
+	}
+	// An external startup log does not create or appear in the default directory.
+	emptyDir := t.TempDir()
+	out.Reset()
+	errout.Reset()
+	if code := run([]string{"-workdir", emptyDir, "-session", filepath.Join(t.TempDir(), "external.jsonl")},
+		strings.NewReader("/list\n/exit\n"), &out, &errout, envFor(srv.URL), nil); code != 0 || !strings.Contains(out.String(), "No sessions.") {
+		t.Fatal(code, out.String(), errout.String())
+	}
+	if _, err := os.Stat(filepath.Join(emptyDir, ".pigo")); !os.IsNotExist(err) {
+		t.Fatal("list created default directory")
+	}
+}
+
+func TestCLINavigationFailureKeepsActive(t *testing.T) {
+	for _, failure := range []string{"missing", "locked", "corrupt", "empty", "workdir", "context", "resume context", "invalid ID", "directory"} {
+		t.Run(failure, func(t *testing.T) {
+			dir := t.TempDir()
+			oldPath := filepath.Join(t.TempDir(), "active.jsonl")
+			target, err := session.Open("", dir, "target-model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			targetPath := target.Path
+			if failure != "locked" {
+				target.Close()
+			} else {
+				defer target.Close()
+			}
+			switch failure {
+			case "missing":
+				os.Remove(targetPath)
+			case "corrupt":
+				os.WriteFile(targetPath, []byte("broken\n"), 0600)
+			case "empty":
+				os.WriteFile(targetPath, nil, 0600)
+			case "workdir":
+				real, _ := filepath.EvalSymlinks(t.TempDir())
+				b, _ := json.Marshal(session.Metadata{Version: 1, Workdir: real, Model: "m"})
+				os.WriteFile(targetPath, []byte(`{"type":"metadata","metadata":`+string(b)+"}\n"), 0600)
+			case "directory":
+				os.Remove(targetPath)
+				os.Mkdir(targetPath, 0700)
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 && (failure == "context" || failure == "resume context") {
+					// Existing active context remains usable; only a new Agent reads this.
+					os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte{0xff}, 0600)
+				}
+				stop(w)
+			}))
+			defer srv.Close()
+			command := "/resume " + navigationID(targetPath)
+			if failure == "context" {
+				command = "/new"
+			} else if failure == "invalid ID" {
+				command = "/resume ../outside"
+			}
+			var out, errout bytes.Buffer
+			code := run([]string{"-workdir", dir, "-session", oldPath}, strings.NewReader("before\n"+command+"\nafter\n/exit\n"),
+				&out, &errout, envFor(srv.URL), nil)
+			if code != 0 || calls.Load() != 2 || !strings.Contains(errout.String(), "Session switch stopped:") {
+				t.Fatal(code, calls.Load(), errout.String())
+			}
+			old := openCLISession(t, dir, oldPath)
+			if ms := old.Load(); len(ms) != 5 || ms[1].Content != "before" || ms[3].Content != "after" {
+				t.Fatal("failure replaced/poisoned active log", ms)
+			}
+			if failure == "missing" {
+				if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+					t.Fatal("resume created missing target")
+				}
+			}
+			if failure == "context" || failure == "resume context" {
+				paths, _ := filepath.Glob(filepath.Join(dir, ".pigo", "sessions", "*.jsonl"))
+				for _, path := range paths {
+					// Candidate construction failure must release its lock.
+					s, err := session.OpenExisting(path, dir)
+					if err != nil {
+						t.Fatal("failed candidate lock leaked", err)
+					}
+					s.Close()
+				}
+			}
+		})
+	}
+}
 func stop(w http.ResponseWriter) {
 	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 }

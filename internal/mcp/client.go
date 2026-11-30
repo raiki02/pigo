@@ -97,17 +97,18 @@ func truncateText(text string, limit int) string {
 
 // Operations are serialized; snapshots use their own state mutex.
 type Client struct {
-	opMu    sync.Mutex
-	stateMu sync.RWMutex
-	http    *http.Client
-	timeout time.Duration
-	nextID  uint64
-	started bool
-	ready   bool
-	closed  bool
-	session string
-	defs    []deepseek.ToolDefinition
-	arrays  map[string]bool
+	opMu        sync.Mutex
+	stateMu     sync.RWMutex
+	http        *http.Client
+	timeout     time.Duration
+	nextID      uint64
+	started     bool
+	ready       bool
+	closed      bool
+	cleanupDone bool
+	session     string
+	defs        []deepseek.ToolDefinition
+	arrays      map[string]bool
 }
 
 func NewDeepWiki(timeout time.Duration) *Client {
@@ -156,6 +157,9 @@ func (c *Client) lockOperation(ctx context.Context) error {
 }
 
 func (c *Client) Initialize(ctx context.Context) error {
+	if _, closed := c.connectionState(); closed {
+		return errors.New("mcp: client closed")
+	}
 	if err := c.lockOperation(ctx); err != nil {
 		return err
 	}
@@ -191,6 +195,10 @@ func (c *Client) Initialize(ctx context.Context) error {
 		return err
 	}
 	c.stateMu.Lock()
+	if c.closed {
+		c.stateMu.Unlock()
+		return errors.New("mcp: client closed")
+	}
 	c.defs, c.arrays = defs, arrays
 	c.ready = true
 	c.stateMu.Unlock()
@@ -401,13 +409,16 @@ func validateSchema(raw json.RawMessage, name string) (bool, error) {
 // ASCII makes repo byte and character lengths identical. Question limits are
 // UTF-8 bytes, deliberately not represented as JSON Schema maxLength (runes).
 const repoPattern = `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$`
+const repoOwnerPattern = `^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/`
 
 var githubRepo = regexp.MustCompile(repoPattern)
+var githubOwner = regexp.MustCompile(repoOwnerPattern)
 
 func localDefinition(name string, array bool) deepseek.ToolDefinition {
 	repo := map[string]any{
 		"type": "string", "pattern": repoPattern, "maxLength": 256,
-		"description": "Public GitHub owner/repo only (ASCII). Owner 1–39 alphanumeric/hyphen, no leading/trailing hyphen; repo 1–100 alphanumeric/._-, not . or ..; total <=256 bytes. No URL or path.",
+		"allOf":       []any{map[string]any{"pattern": repoOwnerPattern}},
+		"description": "Public GitHub owner/repo only (ASCII). Owner 1–39 alphanumeric/hyphen, no leading/trailing or consecutive hyphens; repo 1–100 alphanumeric/._-, not . or ..; total <=256 bytes. No URL or path.",
 	}
 	var repoProperty any = repo
 	if array {
@@ -462,7 +473,7 @@ func (c *Client) Validate(name, arguments string) error {
 	}
 	validRepo := func(raw json.RawMessage) bool {
 		var repo string
-		if isNull(raw) || json.Unmarshal(raw, &repo) != nil || len(repo) > 256 || !githubRepo.MatchString(repo) {
+		if isNull(raw) || json.Unmarshal(raw, &repo) != nil || len(repo) > 256 || !githubRepo.MatchString(repo) || !githubOwner.MatchString(repo) {
 			return false
 		}
 		_, part, _ := strings.Cut(repo, "/")
@@ -689,6 +700,9 @@ func (c *Client) rpc(ctx context.Context, method string, params any, initialize 
 	return c.post(ctx, method, params, c.nextID, initialize)
 }
 func (c *Client) post(ctx context.Context, method string, params any, id uint64, initialize bool) (json.RawMessage, error) {
+	if _, closed := c.connectionState(); closed {
+		return nil, errors.New("mcp: client closed")
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	body, err := json.Marshal(struct {
@@ -782,6 +796,11 @@ func (c *Client) acceptSession(h http.Header, initialize bool) error {
 	}
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
+	// An in-flight initialize may return a session after Close has sealed the
+	// client. Keep it for the later serialized DELETE, never after cleanup.
+	if c.cleanupDone {
+		return errors.New("mcp: client closed")
+	}
 	if !initialize && c.session != values[0] {
 		return errors.New("mcp: unexpected session header change")
 	}
@@ -790,7 +809,14 @@ func (c *Client) acceptSession(h http.Header, initialize bool) error {
 }
 
 func (c *Client) Close(ctx context.Context) error {
-	if _, closed := c.connectionState(); closed {
+	// Seal before waiting, including when ctx is already canceled. Cleanup may
+	// be completed by a later Close if an in-flight operation outlives this wait.
+	c.stateMu.Lock()
+	c.closed, c.ready = true, false
+	c.defs, c.arrays = nil, nil
+	done := c.cleanupDone
+	c.stateMu.Unlock()
+	if done {
 		return nil
 	}
 	timeout := maxCloseTimeout
@@ -804,11 +830,11 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	defer c.opMu.Unlock()
 	c.stateMu.Lock()
-	if c.closed {
+	if c.cleanupDone {
 		c.stateMu.Unlock()
 		return nil
 	}
-	c.closed, c.ready = true, false
+	c.cleanupDone = true
 	s := c.session
 	c.session = ""
 	c.stateMu.Unlock()

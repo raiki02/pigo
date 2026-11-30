@@ -306,6 +306,9 @@ func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
 	if c.Function.Name != "read" && (r.Authorize == nil || !r.Authorize(ctx, c)) {
 		return ErrorResult(errors.New("permission denied"))
 	}
+	if err = r.checkBusinessAllowed(c.Function.Name); err != nil {
+		return ErrorResult(err)
+	}
 	if err = ctx.Err(); err != nil {
 		return ErrorResult(err)
 	}

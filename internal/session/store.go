@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -247,6 +248,18 @@ type Store struct {
 }
 
 func Open(path, workdir, model string) (*Store, error) {
+	return open(path, workdir, model, false)
+}
+
+// OpenExisting resumes a regular file without creating a file or parent directory.
+func OpenExisting(path, workdir string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("missing session path")
+	}
+	return open(path, workdir, "", true)
+}
+
+func open(path, workdir, model string, existing bool) (*Store, error) {
 	root, err := filepath.Abs(workdir)
 	if err != nil {
 		return nil, err
@@ -285,11 +298,17 @@ func Open(path, workdir, model string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return nil, err
+		if !existing {
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				return nil, err
+			}
 		}
 	}
-	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+	if !existing {
+		flags |= syscall.O_CREAT
+	}
+	fd, err := syscall.Open(path, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +328,9 @@ func Open(path, workdir, model string) (*Store, error) {
 	}
 	s := &Store{file: f, Path: path, Metadata: Metadata{Version, root, model}}
 	if st.Size() == 0 {
+		if existing {
+			return nil, errors.New("empty session")
+		}
 		if err = f.Chmod(0600); err != nil {
 			return nil, err
 		}
@@ -322,6 +344,140 @@ func Open(path, workdir, model string) (*Store, error) {
 	}
 	ok = true
 	return s, nil
+}
+
+// Summary reports errors per file so a damaged log does not hide other sessions.
+type Summary struct {
+	ID        string
+	Path      string
+	FirstUser string
+	HasUser   bool
+	Err       error
+}
+
+// sessionDirectory validates the same directory hierarchy as Open, without writes.
+func sessionDirectory(workdir string) (string, error) {
+	root, err := filepath.Abs(workdir)
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	if st, err := os.Stat(root); err != nil || !st.IsDir() {
+		return "", errors.New("invalid workdir")
+	}
+	dir := root
+	for _, part := range []string{".pigo", "sessions"} {
+		dir = filepath.Join(dir, part)
+		st, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return "", errors.New("session directory must not be a symlink or non-directory")
+		}
+	}
+	return dir, nil
+}
+
+func ResolveSession(workdir, id string) (string, error) {
+	name := strings.TrimSuffix(id, ".jsonl")
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return "", errors.New("invalid session ID")
+	}
+	dir, err := sessionDirectory(workdir)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, name+".jsonl")
+	st, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", errors.New("session is not regular file")
+	}
+	return path, nil
+}
+
+func List(workdir string) ([]Summary, error) {
+	dir, err := sessionDirectory(workdir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var summaries []Summary
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && !info.Mode().IsRegular() {
+			continue
+		}
+		s := Summary{ID: strings.TrimSuffix(entry.Name(), ".jsonl"), Path: filepath.Join(dir, entry.Name()), Err: err}
+		if err == nil {
+			s.FirstUser, s.HasUser, s.Err = firstUser(s.Path, filepath.Dir(filepath.Dir(dir)))
+		}
+		summaries = append(summaries, s)
+	}
+	sort.Slice(summaries, func(i, j int) bool { return summaries[i].Path > summaries[j].Path })
+	return summaries, nil
+}
+
+func firstUser(path, root string) (string, bool, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", false, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return "", false, errors.New("session is not regular file")
+	}
+	reader := bufio.NewReader(f)
+	for n := 0; ; n++ {
+		var line []byte
+		for {
+			part, e := reader.ReadSlice('\n')
+			line = append(line, part...)
+			if len(line) > 32<<20 {
+				return "", false, errors.New("session record too large")
+			}
+			if e == bufio.ErrBufferFull {
+				continue
+			}
+			err = e
+			break
+		}
+		if err == io.EOF {
+			return "", false, nil // An incomplete tail is never repaired here.
+		}
+		if err != nil {
+			return "", false, err
+		}
+		var rec record
+		if err := decode(line, &rec); err != nil {
+			return "", false, fmt.Errorf("corrupt session line %d: %w", n+1, err)
+		}
+		if n == 0 {
+			if rec.Type != "metadata" || rec.Metadata.Version != Version || rec.Metadata.Workdir != root || rec.Metadata.Model == "" {
+				return "", false, errors.New("invalid session metadata/version or workdir mismatch")
+			}
+		} else if rec.Type == "metadata" {
+			return "", false, errors.New("unexpected metadata")
+		} else if rec.Type == "message" && rec.Message.Role == "user" {
+			return rec.Message.Content, true, nil
+		}
+	}
 }
 func decode(b []byte, v any) error {
 	d := json.NewDecoder(bytes.NewReader(b))

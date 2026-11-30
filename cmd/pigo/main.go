@@ -146,6 +146,7 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 		fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME -base-url URL -yes -max-steps N -request-timeout 120s -bash-timeout 60s")
 		fmt.Fprintln(out, workflowHelp)
 		fmt.Fprintln(out, compactionHelp)
+		fmt.Fprintln(out, navigationHelp)
 		fmt.Fprintln(out, deepWikiHelp)
 		return 0
 	}
@@ -158,7 +159,7 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 		fmt.Fprintln(errout, err)
 		return 1
 	}
-	defer store.Close()
+	defer func() { store.Close() }()
 	for _, w := range store.Warnings {
 		fmt.Fprintln(errout, w)
 	}
@@ -183,38 +184,15 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 	}()
 	var input *inputReader
 	var registry *tools.Registry
-	auth := func(ctx context.Context, call deepseek.ToolCall) bool {
-		if c.Yes {
-			return true
+	defer func() {
+		if registry != nil {
+			registry.SetBusinessAllowed(false)
 		}
-		if c.Prompt != "" {
-			return false
-		}
-		if _, remote := registry.RemoteTool(call.Function.Name); remote {
-			fmt.Fprintf(errout, "\nAllow %s sending to DeepWiki: %s? [y/N] ", call.Function.Name, deepWikiArgumentsDisplay(call.Function.Arguments))
-		} else {
-			fmt.Fprintf(errout, "\nAllow %s %s? [y/N] ", call.Function.Name, call.Function.Arguments)
-		}
-		answer, err := input.next(ctx)
-		return err == nil && (strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes"))
-	}
-	registry, err = tools.New(c.Workdir, c.BashTimeout, auth)
-	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 1
-	}
-	// Every exit, including constructor/protection failures, closes permission.
-	defer registry.SetBusinessAllowed(false)
-	if err == nil {
-		err = registry.ProtectSession(store.Path)
-	}
-	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 1
-	}
+	}()
+	var remote DeepWikiLifecycle
 	if c.DeepWiki {
 		fmt.Fprintln(errout, "DeepWiki enabled: initializing public metadata only (no project/source/repository/question sent); plan mode discovers metadata but exposes no remote tools.")
-		remote := factory(c.DeepWikiTimeout)
+		remote = factory(c.DeepWikiTimeout)
 		if remote == nil {
 			fmt.Fprintln(errout, "DeepWiki initialization stopped: initialization_failed")
 			return 1
@@ -238,61 +216,105 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 			fmt.Fprintln(errout, "DeepWiki initialization stopped:", deepWikiFailureCategory(err, "initialization_failed"))
 			return 1
 		}
-		if err := registry.SetDeepWiki(remote); err != nil {
-			fmt.Fprintln(errout, "DeepWiki initialization stopped: invalid_metadata")
-			return 1
+	}
+	compactionStarted, compactionFailed := false, false
+	// Each invocation binds callbacks to its own Registry. The input reader and
+	// initialized remote client belong to the process, not to an individual log.
+	build := func(store *session.Store, mode session.Mode) (*agent.Agent, error) {
+		var registry *tools.Registry
+		auth := func(ctx context.Context, call deepseek.ToolCall) bool {
+			if c.Yes {
+				return true
+			}
+			if c.Prompt != "" {
+				return false
+			}
+			if _, remote := registry.RemoteTool(call.Function.Name); remote {
+				fmt.Fprintf(errout, "\nAllow %s sending to DeepWiki: %s? [y/N] ", call.Function.Name, deepWikiArgumentsDisplay(call.Function.Arguments))
+			} else {
+				fmt.Fprintf(errout, "\nAllow %s %s? [y/N] ", call.Function.Name, call.Function.Arguments)
+			}
+			answer, err := input.next(ctx)
+			return err == nil && (strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes"))
 		}
+		registry, err := tools.New(c.Workdir, c.BashTimeout, auth)
+		if err != nil {
+			return nil, err
+		}
+		if err := registry.SetDeepWiki(remote); err != nil {
+			return nil, errors.New("DeepWiki initialization stopped: invalid_metadata")
+		}
+		client, err := deepseek.NewClient(c.BaseURL, c.APIKey, store.Metadata.Model, c.RequestTimeout)
+		if err != nil {
+			return nil, err
+		}
+		// Recovery also validates plans. Classify invalid awaiting references before
+		// construction so arbitrary PlanText errors never reach terminal output.
+		registry.SetBusinessAllowed(false)
+		if _, _, err := awaitingPlanText(store); err != nil {
+			return nil, err
+		}
+		a, err := agent.NewWithMode(client, registry, store, c.MaxSteps, mode, agent.CompactionOptions{
+			Auto: c.AutoCompact, TriggerBytes: c.CompactTrigger, TargetBytes: c.CompactTarget,
+		})
+		if err != nil {
+			return nil, err
+		}
+		a.Text = func(s string) { fmt.Fprint(out, terminalPlanText(s)) }
+		a.CompactionEvent = func(event agent.CompactionEvent) {
+			compactionStarted = true
+			if event.State == "failure" {
+				compactionFailed = true
+			}
+			fmt.Fprintf(errout, "[compact %s] bytes %d -> %d; covered messages %d; through message %d; summary requests %d\n",
+				event.State, event.BeforeBytes, event.AfterBytes, event.CoveredMessages, event.ThroughMessage, event.Requests)
+			if event.State == "begin" {
+				fmt.Fprintln(errout, "Compaction summary requests incur additional model API costs; no tool approval is required.")
+			}
+		}
+		a.ToolEvent = func(call deepseek.ToolCall, result string) {
+			if _, remote := registry.RemoteTool(call.Function.Name); remote {
+				if result == "" {
+					fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
+				} else if category := deepWikiResultCategory(result); category != "" {
+					fmt.Fprintf(errout, "[tool %s result] %s\n", call.Function.Name, category)
+				}
+				return
+			}
+			if result == "" {
+				fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
+			} else if strings.Contains(result, `"error"`) {
+				fmt.Fprintf(errout, "[tool %s result] %s\n", call.Function.Name, result)
+			}
+		}
+		return a, nil
 	}
-	model := c.Model
-	if c.Session != "" {
-		model = store.Metadata.Model
-	}
-	client, err := deepseek.NewClient(c.BaseURL, c.APIKey, model, c.RequestTimeout)
+	a, err := build(store, session.Mode(c.Mode))
 	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 1
-	}
-	// Recovery also validates plans. Classify invalid awaiting references before
-	// construction so arbitrary PlanText errors never reach terminal output.
-	registry.SetBusinessAllowed(false)
-	if _, _, err := awaitingPlanText(store); err != nil {
 		fmt.Fprintln(errout, turnStopReason(err))
 		return 1
 	}
-	a, err := agent.NewWithMode(client, registry, store, c.MaxSteps, session.Mode(c.Mode), agent.CompactionOptions{
-		Auto: c.AutoCompact, TriggerBytes: c.CompactTrigger, TargetBytes: c.CompactTarget,
-	})
-	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 1
-	}
-	a.Text = func(s string) { fmt.Fprint(out, terminalPlanText(s)) }
-	compactionStarted, compactionFailed := false, false
-	a.CompactionEvent = func(event agent.CompactionEvent) {
-		compactionStarted = true
-		if event.State == "failure" {
-			compactionFailed = true
+	registry = a.Tools
+	// A candidate owns its Store until construction succeeds and the old Store
+	// closes. A close failure is fatal: resource ownership is no longer certain.
+	switchSession := func(candidate *session.Store) (fatal bool, err error) {
+		next, err := build(candidate, a.Mode())
+		if err != nil {
+			candidate.Close()
+			return false, err
 		}
-		fmt.Fprintf(errout, "[compact %s] bytes %d -> %d; covered messages %d; through message %d; summary requests %d\n",
-			event.State, event.BeforeBytes, event.AfterBytes, event.CoveredMessages, event.ThroughMessage, event.Requests)
-		if event.State == "begin" {
-			fmt.Fprintln(errout, "Compaction summary requests incur additional model API costs; no tool approval is required.")
+		if err := store.Close(); err != nil {
+			next.Tools.SetBusinessAllowed(false)
+			candidate.Close()
+			return true, err
 		}
-	}
-	a.ToolEvent = func(call deepseek.ToolCall, result string) {
-		if _, remote := registry.RemoteTool(call.Function.Name); remote {
-			if result == "" {
-				fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
-			} else if category := deepWikiResultCategory(result); category != "" {
-				fmt.Fprintf(errout, "[tool %s result] %s\n", call.Function.Name, category)
-			}
-			return
+		registry.SetBusinessAllowed(false)
+		store, a, registry = candidate, next, next.Tools
+		for _, warning := range store.Warnings {
+			fmt.Fprintln(errout, warning)
 		}
-		if result == "" {
-			fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
-		} else if strings.Contains(result, `"error"`) {
-			fmt.Fprintf(errout, "[tool %s result] %s\n", call.Function.Name, result)
-		}
+		fmt.Fprintln(errout, "Session:", boundedTerminalString(store.Path))
+		return false, nil
 	}
 	pauseNotice := func() error {
 		if err := displayAwaitingPlan(a, errout); err != nil {
@@ -342,9 +364,10 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 		}
 		return 0
 	}
-	fmt.Fprintln(errout, "Pigo interactive: /help, /mode, /plan, /execute, /compact, /exit. Ctrl+C cancels an active turn or compaction; at idle it exits.")
+	fmt.Fprintln(errout, "Pigo interactive: /help, /new, /list, /resume, /mode, /plan, /execute, /compact, /exit. Ctrl+C cancels an active turn or compaction; at idle it exits.")
 	fmt.Fprintln(errout, workflowHelp)
 	fmt.Fprintln(errout, compactionHelp)
+	fmt.Fprintln(errout, navigationHelp)
 	for {
 		fmt.Fprint(errout, "> ")
 		line, err := input.next(root)
@@ -392,7 +415,12 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 				fmt.Fprintf(out, "mode=%s; waiting for a new task\n", a.Mode())
 			}
 			continue
-		case "/execute", "/help", "/compact", "/exit":
+		case "/resume":
+			if !(len(fields) == 2 && fields[1] != "--session" || len(fields) == 3 && fields[1] == "--session") {
+				fmt.Fprintln(errout, "Usage: /resume ID | /resume --session ID")
+				continue
+			}
+		case "/execute", "/help", "/compact", "/exit", "/new", "/list":
 			if len(fields) != 1 {
 				fmt.Fprintf(errout, "Usage: %s\n", fields[0])
 				continue
@@ -404,6 +432,63 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 			}
 		}
 		switch fields[0] {
+		case "/list":
+			summaries, err := session.List(c.Workdir)
+			if err != nil {
+				fmt.Fprintln(errout, "List stopped:", boundedTerminalString(err.Error()))
+				continue
+			}
+			if len(summaries) == 0 {
+				fmt.Fprintln(out, "No sessions.")
+			}
+			for _, summary := range summaries {
+				marker := " "
+				if sameSessionFile(summary.Path, store.Path) {
+					marker = "*"
+				}
+				if summary.Err != nil {
+					fmt.Fprintf(out, "%s %s [unreadable: %s]\n", marker, boundedTerminalString(summary.ID), boundedTerminalString(summary.Err.Error()))
+					continue
+				}
+				preview := "(no user messages)"
+				if summary.HasUser {
+					preview = summary.FirstUser
+				}
+				fmt.Fprintf(out, "%s %s %s\n", marker, boundedTerminalString(summary.ID), boundedTerminalString(preview))
+			}
+			continue
+		case "/new", "/resume":
+			var candidate *session.Store
+			var err error
+			if fields[0] == "/new" {
+				candidate, err = session.Open("", c.Workdir, c.Model)
+			} else {
+				var path string
+				path, err = session.ResolveSession(c.Workdir, fields[len(fields)-1])
+				if err == nil && sameSessionFile(path, store.Path) {
+					fmt.Fprintln(out, "Already in session:", boundedTerminalString(path))
+					continue
+				}
+				if err == nil {
+					candidate, err = session.OpenExisting(path, c.Workdir)
+				}
+			}
+			fatal := false
+			if err == nil {
+				fatal, err = switchSession(candidate)
+			}
+			if err != nil {
+				fmt.Fprintln(errout, "Session switch stopped:", boundedTerminalString(turnStopReason(err)))
+				if fatal {
+					return 1
+				}
+				continue
+			}
+			if err := pauseNotice(); err != nil {
+				fmt.Fprintln(errout, turnStopReason(err))
+				return 1
+			}
+			continue
 		case "/exit":
 			return 0
 		case "/help":
@@ -411,6 +496,7 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 			fmt.Fprintln(out, workflowHelp)
 			fmt.Fprintln(out, compactionHelp)
 			fmt.Fprintln(out, deepWikiHelp)
+			fmt.Fprintln(out, navigationHelp)
 			continue
 		case "/compact":
 			ctx, end := state.begin(root)
@@ -441,6 +527,20 @@ func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, 
 		}
 	}
 }
+
+func sameSessionFile(left, right string) bool {
+	l, err := os.Stat(left)
+	if err != nil {
+		return false
+	}
+	r, err := os.Stat(right)
+	return err == nil && os.SameFile(l, r)
+}
+
+const navigationHelp = `/new starts an independent session; /list lists default sessions with first user previews (* marks current).
+/resume ID or /resume --session ID resumes an existing default session; optional .jsonl suffix, no paths or list indexes.
+Navigation makes no model requests and preserves awaiting plans. Sessions live in <real workdir>/.pigo/sessions/.
+-session FILE retains startup path behavior, including external files; /list and interactive resume use only the default directory.`
 
 const deepWikiHelp = `-deepwiki=false (default): no DeepWiki client or network. -deepwiki enables fixed public DeepWiki MCP metadata discovery at startup.
 -deepwiki-timeout 60s: independent initialization/request timeout, >0 and <=300s; exit cleanup is bounded to 3s.
