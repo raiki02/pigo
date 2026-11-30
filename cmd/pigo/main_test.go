@@ -24,13 +24,14 @@ import (
 	"unicode"
 
 	"pigo/internal/agent"
+	"pigo/internal/config"
 	"pigo/internal/deepseek"
 	"pigo/internal/mcp"
 	"pigo/internal/session"
 	"pigo/internal/tools"
 )
 
-type cliFakeDeepWiki struct {
+type cliFakeRemote struct {
 	ready              bool
 	initializes, calls int
 	closes             int
@@ -40,20 +41,28 @@ type cliFakeDeepWiki struct {
 	call               func(context.Context, string, string) (mcp.Result, error)
 }
 
-func (f *cliFakeDeepWiki) Initialized() bool { return f.ready }
-func (f *cliFakeDeepWiki) Definitions() []deepseek.ToolDefinition {
+func (f *cliFakeRemote) Initialized() bool { return f.ready }
+func (f *cliFakeRemote) Definitions() []deepseek.ToolDefinition {
 	if f.defs != nil {
 		return f.defs
 	}
 	var defs []deepseek.ToolDefinition
-	for _, name := range []string{"deepwiki_read_wiki_structure", "deepwiki_read_wiki_contents", "deepwiki_ask_wiki_question"} {
+	for _, remote := range []string{"lookup", "contents", "question"} {
 		defs = append(defs, deepseek.ToolDefinition{Type: "function", Function: deepseek.FunctionDefinition{
-			Name: name, Parameters: json.RawMessage(`{"type":"object","properties":{"repoName":{"type":"string"},"question":{"type":"string"}},"additionalProperties":false}`),
+			Name: mcp.ModelName("fixture", remote), Parameters: json.RawMessage(`{"type":"object","properties":{"repoName":{"type":"string"},"question":{"type":"string"}},"additionalProperties":false}`),
 		}})
 	}
 	return defs
 }
-func (f *cliFakeDeepWiki) Validate(name, raw string) error {
+func (f *cliFakeRemote) ToolIdentity(name string) (string, string, string, bool) {
+	for _, remote := range []string{"lookup", "contents", "question"} {
+		if name == mcp.ModelName("fixture", remote) {
+			return "fixture", "https://fixture.example", remote, true
+		}
+	}
+	return "", "", "", false
+}
+func (f *cliFakeRemote) Validate(name, raw string) error {
 	var fields map[string]json.RawMessage
 	if !f.ready || len(raw) > 32<<10 || json.Unmarshal([]byte(raw), &fields) != nil || fields["repoName"] == nil {
 		return errors.New("PRIVATE invalid arguments")
@@ -65,7 +74,7 @@ func (f *cliFakeDeepWiki) Validate(name, raw string) error {
 	}
 	return errors.New("PRIVATE unknown tool")
 }
-func (f *cliFakeDeepWiki) Initialize(ctx context.Context) error {
+func (f *cliFakeRemote) Initialize(ctx context.Context) error {
 	f.initializes++
 	if f.init != nil {
 		if err := f.init(ctx); err != nil {
@@ -75,14 +84,14 @@ func (f *cliFakeDeepWiki) Initialize(ctx context.Context) error {
 	f.ready = true
 	return nil
 }
-func (f *cliFakeDeepWiki) Call(ctx context.Context, name, raw string) (mcp.Result, error) {
+func (f *cliFakeRemote) Call(ctx context.Context, name, raw string) (mcp.Result, error) {
 	f.calls++
 	if f.call != nil {
 		return f.call(ctx, name, raw)
 	}
 	return mcp.Result{Text: "fixture remote data"}, nil
 }
-func (f *cliFakeDeepWiki) Close(ctx context.Context) error {
+func (f *cliFakeRemote) Close(ctx context.Context) error {
 	f.closes++
 	f.ready = false
 	if f.close != nil {
@@ -91,7 +100,15 @@ func (f *cliFakeDeepWiki) Close(ctx context.Context) error {
 	return nil
 }
 
-func TestCLIDeepWikiLifecycle(t *testing.T) {
+func writeCLIConfig(t *testing.T, dir, timeout string) {
+	t.Helper()
+	b, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"fixture": map[string]any{"type": "http", "url": "https://fixture.example/mcp", "timeout": timeout}}})
+	if err := os.WriteFile(filepath.Join(dir, "mcp.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCLIMCPLifecycle(t *testing.T) {
 	for _, mode := range []string{"disabled", "enabled", "init_failure", "invalid_metadata", "timeout", "interrupt", "sigterm", "cleanup_failure", "close_bound"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -105,7 +122,7 @@ func TestCLIDeepWikiLifecycle(t *testing.T) {
 			defer srv.Close()
 			signals := make(chan os.Signal, 1)
 			constructed := 0
-			fake := &cliFakeDeepWiki{}
+			fake := &cliFakeRemote{}
 			var initContext context.Context
 			fake.init = func(ctx context.Context) error {
 				initContext = ctx
@@ -150,16 +167,16 @@ func TestCLIDeepWikiLifecycle(t *testing.T) {
 			if mode == "invalid_metadata" {
 				fake.defs = []deepseek.ToolDefinition{{Type: "function"}}
 			}
-			args := []string{"-workdir", dir, "-session", path, "-deepwiki-timeout", "25ms"}
+			args := []string{"-workdir", dir, "-session", path}
 			if mode != "disabled" {
-				args = append(args, "-deepwiki")
+				writeCLIConfig(t, dir, "25ms")
 			}
 			var out, errout bytes.Buffer
 			start := time.Now()
-			code := runWithDeepWikiFactory(args, strings.NewReader("/exit\n"), &out, &errout, envFor(srv.URL), signals, func(timeout time.Duration) DeepWikiLifecycle {
+			code := runWithMCPFactory(args, strings.NewReader("/exit\n"), &out, &errout, envFor(srv.URL), signals, func(server config.MCPServer) MCPLifecycle {
 				constructed++
-				if timeout != 25*time.Millisecond {
-					t.Error("constructor timeout", timeout)
+				if server.Timeout != 25*time.Millisecond {
+					t.Error("constructor timeout", server.Timeout)
 				}
 				return fake
 			})
@@ -193,7 +210,7 @@ func TestCLIDeepWikiLifecycle(t *testing.T) {
 	}
 }
 
-func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
+func TestCLIMCPAuthorizationAndPlan(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, input string
 		single, yes       bool
@@ -210,9 +227,10 @@ func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
 			dir := t.TempDir()
 			question := "question\n\u202econcealed"
 			raw, _ := json.Marshal(map[string]any{"repoName": []string{"owner/repo", "other/repo"}, "question": question})
-			fake := &cliFakeDeepWiki{}
+			fake := &cliFakeRemote{}
+			writeCLIConfig(t, dir, "60s")
 			fake.call = func(_ context.Context, name, args string) (mcp.Result, error) {
-				if name != "deepwiki_ask_wiki_question" || args != string(raw) {
+				if name != mcp.ModelName("fixture", "question") || args != string(raw) {
 					t.Error("authorization changed outgoing data", name, args)
 				}
 				return mcp.Result{IsError: true, Error: "remote_tool_error", Text: "PRIVATE_REMOTE_RESULT \x1b[2J"}, errors.New("PRIVATE_REMOTE_ERROR")
@@ -225,13 +243,13 @@ func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
 				}
 				found := false
 				for _, def := range req.Tools {
-					found = found || def.Function.Name == "deepwiki_ask_wiki_question"
+					found = found || def.Function.Name == mcp.ModelName("fixture", "question")
 				}
 				if found != (tc.mode != "plan") {
 					t.Error("mode tools violated", tc.mode, req.Tools)
 				}
 				if requests.Add(1) == 1 {
-					sendTool(w, "deepwiki_ask_wiki_question", string(raw))
+					sendTool(w, mcp.ModelName("fixture", "question"), string(raw))
 				} else {
 					result := requestTool(req, "w")
 					if result == nil || (tc.wantCalls == 0 && !strings.Contains(result.Content, "permission denied")) ||
@@ -242,7 +260,7 @@ func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			args := []string{"-workdir", dir, "-deepwiki", "-mode", tc.mode, "-auto-compact=false"}
+			args := []string{"-workdir", dir, "-mode", tc.mode, "-auto-compact=false"}
 			if tc.single {
 				args = append(args, "-prompt", "task")
 			}
@@ -250,7 +268,7 @@ func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
 				args = append(args, "-yes")
 			}
 			var out, errout bytes.Buffer
-			code := runWithDeepWikiFactory(args, strings.NewReader(tc.input), &out, &errout, envFor(srv.URL), nil, func(time.Duration) DeepWikiLifecycle { return fake })
+			code := runWithMCPFactory(args, strings.NewReader(tc.input), &out, &errout, envFor(srv.URL), nil, func(config.MCPServer) MCPLifecycle { return fake })
 			wantCode, wantRequests := 0, int32(2)
 			if tc.mode == "plan" {
 				wantCode, wantRequests = 1, 1
@@ -262,7 +280,7 @@ func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
 			if strings.Contains(display, "PRIVATE_REMOTE") || strings.ContainsRune(display, '\x1b') || strings.ContainsRune(display, '\u202e') {
 				t.Fatal("untrusted output leaked", display)
 			}
-			if !tc.single && !tc.yes && (!strings.Contains(display, `"owner/repo", "other/repo"`) || !strings.Contains(display, `question\u000a\u202econcealed`)) {
+			if !tc.single && !tc.yes && (!strings.Contains(display, `service="fixture" origin="https://fixture.example" tool="question"`) || !strings.Contains(display, `owner/repo`) || !strings.Contains(display, `\u202econcealed`)) {
 				t.Fatal("missing safe actual outgoing authorization", display)
 			}
 			store := openCLISession(t, dir, "")
@@ -273,7 +291,7 @@ func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
 	}
 }
 
-func TestCLIDeepWikiSafeDisplayAndHelp(t *testing.T) {
+func TestCLIMCPSafeDisplayAndHelp(t *testing.T) {
 	for _, text := range []string{"\x1b[2J\n\r\t\\\"\u202e\u2028", strings.Repeat("中", 16000), strings.Repeat("\x01", 16000)} {
 		safe := boundedTerminalString(text)
 		if len(safe) > 2064 || !strings.HasPrefix(safe, `"`) || !strings.HasSuffix(safe, `"`) {
@@ -286,17 +304,17 @@ func TestCLIDeepWikiSafeDisplayAndHelp(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{`{"error":"PRIVATE header session \u001b"}`, `{"isError":true}`, "PRIVATE malformed", strings.Repeat("x", mcp.MaxResultJSONBytes+1)} {
-		if got := deepWikiResultCategory(raw); got != "call_failed" && got != "invalid_result" {
+		if got := mcpResultCategory(raw); got != "call_failed" && got != "invalid_result" {
 			t.Fatal("non-fixed classification", got)
 		}
 	}
-	for _, args := range [][]string{{"-h"}, {"-help"}, {"-deepwiki", "-h"}} {
+	for _, args := range [][]string{{"-h"}, {"-help"}, {"-mcp-config", "missing", "-h"}} {
 		var out, errout bytes.Buffer
-		code := runWithDeepWikiFactory(args, strings.NewReader(""), &out, &errout, func(string) string { return "" }, nil, func(time.Duration) DeepWikiLifecycle {
+		code := runWithMCPFactory(args, strings.NewReader(""), &out, &errout, func(string) string { return "" }, nil, func(config.MCPServer) MCPLifecycle {
 			t.Fatal("help constructed client")
 			return nil
 		})
-		for _, fragment := range []string{"-deepwiki=false", "-deepwiki-timeout 60s", "<=300s", "Metadata", "plan mode", "ordinary authorization", "DeepSeek", "current flags"} {
+		for _, fragment := range []string{"-mcp-config PATH", "startup CWD", "<=300s", "Metadata", "plan mode", "ordinary authorization", "DeepSeek", "current configuration"} {
 			if code != 0 || !strings.Contains(out.String(), fragment) {
 				t.Fatal("help missing", fragment, code, out.String())
 			}
@@ -339,7 +357,7 @@ func TestCLIOrdinaryModelErrorsAreSafeAndBounded(t *testing.T) {
 	}
 }
 
-func TestCLIDeepWikiRestoreUsesCurrentFlags(t *testing.T) {
+func TestCLIMCPRestoreUsesCurrentConfig(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
 			dir := t.TempDir()
@@ -365,13 +383,16 @@ func TestCLIDeepWikiRestoreUsesCurrentFlags(t *testing.T) {
 				stop(w)
 			}))
 			defer srv.Close()
-			fake, constructors := &cliFakeDeepWiki{}, 0
-			args := []string{"-workdir", dir, "-session", path, "-deepwiki=" + fmt.Sprint(enabled), "-deepwiki-timeout", "7s", "-yes"}
+			fake, constructors := &cliFakeRemote{}, 0
+			if enabled {
+				writeCLIConfig(t, dir, "7s")
+			}
+			args := []string{"-workdir", dir, "-session", path, "-yes"}
 			var out, errout bytes.Buffer
-			code := runWithDeepWikiFactory(args, strings.NewReader("/help\n/exit\n"), &out, &errout, envFor(srv.URL), nil, func(timeout time.Duration) DeepWikiLifecycle {
+			code := runWithMCPFactory(args, strings.NewReader("/help\n/exit\n"), &out, &errout, envFor(srv.URL), nil, func(server config.MCPServer) MCPLifecycle {
 				constructors++
-				if timeout != 7*time.Second {
-					t.Error("current timeout lost", timeout)
+				if server.Timeout != 7*time.Second {
+					t.Error("current timeout lost", server.Timeout)
 				}
 				return fake
 			})
@@ -386,29 +407,30 @@ func TestCLIDeepWikiRestoreUsesCurrentFlags(t *testing.T) {
 			if len(restored.Pending()) != 0 || len(restored.Load()) != 4 || !strings.Contains(restored.Load()[3].Content, "interrupted") {
 				t.Fatal("pending restore not interrupted", restored.Load())
 			}
-			if !strings.Contains(out.String(), "-deepwiki-timeout 60s") {
-				t.Fatal("interactive help missing DeepWiki")
+			if !strings.Contains(out.String(), "-mcp-config PATH") {
+				t.Fatal("interactive help missing MCP")
 			}
 		})
 	}
 }
 
-func TestCLIDeepWikiRecoveredPlanApproval(t *testing.T) {
+func TestCLIMCPRecoveredPlanApproval(t *testing.T) {
 	for _, action := range []string{"idle yes", "approve denied", "approve yes"} {
 		t.Run(action, func(t *testing.T) {
 			dir := t.TempDir()
 			path := seedAwaitingSession(t, dir)
-			fake := &cliFakeDeepWiki{}
+			fake := &cliFakeRemote{}
+			writeCLIConfig(t, dir, "60s")
 			var modelCalls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if modelCalls.Add(1) == 1 {
-					sendTool(w, "deepwiki_read_wiki_structure", `{"repoName":"owner/repo"}`)
+					sendTool(w, mcp.ModelName("fixture", "lookup"), `{"repoName":"owner/repo"}`)
 				} else {
 					stop(w)
 				}
 			}))
 			defer srv.Close()
-			args := []string{"-workdir", dir, "-session", path, "-deepwiki", "-auto-compact=false"}
+			args := []string{"-workdir", dir, "-session", path, "-auto-compact=false"}
 			input, wantModels, wantCalls := "/exit\n", int32(0), 0
 			switch action {
 			case "idle yes":
@@ -420,7 +442,7 @@ func TestCLIDeepWikiRecoveredPlanApproval(t *testing.T) {
 				input, wantModels, wantCalls = "/execute\n/exit\n", 2, 1
 			}
 			var out, errout bytes.Buffer
-			code := runWithDeepWikiFactory(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil, func(time.Duration) DeepWikiLifecycle { return fake })
+			code := runWithMCPFactory(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil, func(config.MCPServer) MCPLifecycle { return fake })
 			if code != 0 || modelCalls.Load() != wantModels || fake.calls != wantCalls || fake.initializes != 1 || fake.closes != 1 {
 				t.Fatal("restored approval/auth boundary", code, fake, errout.String())
 			}
@@ -432,12 +454,13 @@ func TestCLIDeepWikiRecoveredPlanApproval(t *testing.T) {
 	}
 }
 
-func TestCLIDeepWikiCallCancelAndFreshCleanup(t *testing.T) {
+func TestCLIMCPCallCancelAndFreshCleanup(t *testing.T) {
 	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			dir := t.TempDir()
 			signals := make(chan os.Signal, 1)
-			fake := &cliFakeDeepWiki{}
+			fake := &cliFakeRemote{}
+			writeCLIConfig(t, dir, "60s")
 			var callContext context.Context
 			fake.call = func(ctx context.Context, _, _ string) (mcp.Result, error) {
 				callContext = ctx
@@ -456,12 +479,12 @@ func TestCLIDeepWikiCallCancelAndFreshCleanup(t *testing.T) {
 				if modelCalls.Add(1) != 1 {
 					t.Error("canceled remote call retried model")
 				}
-				sendTool(w, "deepwiki_read_wiki_contents", `{"repoName":"owner/repo"}`)
+				sendTool(w, mcp.ModelName("fixture", "contents"), `{"repoName":"owner/repo"}`)
 			}))
 			defer srv.Close()
 			var out, errout bytes.Buffer
-			code := runWithDeepWikiFactory([]string{"-workdir", dir, "-deepwiki", "-prompt", "task", "-yes"},
-				strings.NewReader(""), &out, &errout, envFor(srv.URL), signals, func(time.Duration) DeepWikiLifecycle { return fake })
+			code := runWithMCPFactory([]string{"-workdir", dir, "-prompt", "task", "-yes"},
+				strings.NewReader(""), &out, &errout, envFor(srv.URL), signals, func(config.MCPServer) MCPLifecycle { return fake })
 			if code != 1 || fake.calls != 1 || fake.closes != 1 || modelCalls.Load() != 1 || strings.Contains(out.String()+errout.String(), "PRIVATE") {
 				t.Fatal("cancel replay/leak", code, fake, errout.String())
 			}
@@ -473,15 +496,193 @@ func TestCLIDeepWikiCallCancelAndFreshCleanup(t *testing.T) {
 	}
 }
 
-func TestCLIDeepWikiNilFactoryStops(t *testing.T) {
+func TestCLIMCPNilFactoryStops(t *testing.T) {
 	dir := t.TempDir()
+	writeCLIConfig(t, dir, "60s")
 	var out, errout bytes.Buffer
-	code := runWithDeepWikiFactory([]string{"-workdir", dir, "-deepwiki"}, strings.NewReader("/exit\n"), &out, &errout,
-		envFor("http://127.0.0.1:1"), nil, func(time.Duration) DeepWikiLifecycle { return nil })
+	code := runWithMCPFactory([]string{"-workdir", dir}, strings.NewReader("/exit\n"), &out, &errout,
+		envFor("http://127.0.0.1:1"), nil, func(config.MCPServer) MCPLifecycle { return nil })
 	if code != 1 || !strings.Contains(errout.String(), "initialization_failed") {
 		t.Fatal(code, errout.String())
 	}
 	openCLISession(t, dir, "")
+}
+
+func TestCLIMCPMultiServiceFailureCleanupAndDisabled(t *testing.T) {
+	for _, failure := range []string{"none", "init", "metadata", "typed-nil"} {
+		t.Run(failure, func(t *testing.T) {
+			dir := t.TempDir()
+			raw := `{"mcpServers":{"zdisabled":{"type":"http","url":"https://disabled.example","disabled":true},"beta":{"type":"http","url":"https://beta.example"},"alpha":{"type":"http","url":"https://alpha.example"}}}`
+			if err := os.WriteFile(filepath.Join(dir, "mcp.json"), []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var order []string
+			var out, errout bytes.Buffer
+			code := runWithMCPFactory([]string{"-workdir", dir}, strings.NewReader("/new\n/exit\n"), &out, &errout, envFor("http://127.0.0.1:1"), nil, func(s config.MCPServer) MCPLifecycle {
+				order = append(order, "new:"+s.ID)
+				if s.ID == "zdisabled" {
+					t.Fatal("disabled service constructed")
+				}
+				if failure == "typed-nil" && s.ID == "beta" {
+					return (*cliFakeRemote)(nil)
+				}
+				f := &cliFakeRemote{defs: []deepseek.ToolDefinition{}}
+				f.init = func(context.Context) error {
+					order = append(order, "init:"+s.ID)
+					if failure == "init" && s.ID == "beta" {
+						return errors.New("SECRET partial session")
+					}
+					return nil
+				}
+				if failure == "metadata" && s.ID == "beta" {
+					f.defs = []deepseek.ToolDefinition{{Type: "function"}}
+				}
+				f.close = func(ctx context.Context) error {
+					order = append(order, "close:"+s.ID)
+					if ctx.Err() != nil {
+						t.Error("cleanup inherited cancellation")
+					}
+					if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 3*time.Second {
+						t.Error("unbounded cleanup")
+					}
+					return nil
+				}
+				return f
+			})
+			want := []string{"new:alpha", "init:alpha", "new:beta", "init:beta", "close:beta", "close:alpha"}
+			if failure == "typed-nil" {
+				want = []string{"new:alpha", "init:alpha", "new:beta", "close:alpha"}
+			}
+			wantCode := 1
+			if failure == "none" {
+				wantCode = 0
+			}
+			if code != wantCode || !reflect.DeepEqual(order, want) || strings.Contains(out.String()+errout.String(), "SECRET") {
+				t.Fatal(code, order, errout.String())
+			}
+		})
+	}
+}
+
+func TestCLIMCPInvalidConfigBeforeSessionOrNetwork(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "should-not-exist.jsonl")
+	if err := os.WriteFile(filepath.Join(dir, "mcp.json"), []byte(`{"mcpServers":{"bad":{"type":"http","url":"https://SECRET@example.com"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code := runWithMCPFactory([]string{"-workdir", dir, "-session", path}, strings.NewReader(""), &out, &out, envFor("http://127.0.0.1:1"), nil, func(config.MCPServer) MCPLifecycle { t.Fatal("invalid config constructed client"); return nil })
+	if _, err := os.Stat(path); !os.IsNotExist(err) || code != 2 || strings.Contains(out.String(), "SECRET") {
+		t.Fatal(code, out.String(), err)
+	}
+}
+
+func TestCLIActualMultiHTTPServicesAndHeaderIsolation(t *testing.T) {
+	dir := t.TempDir()
+	servers := map[string]any{}
+	var initializes [2]atomic.Int32
+	var calls [2]atomic.Int32
+	var deletes [2]atomic.Int32
+	for i, id := range []string{"alpha", "beta"} {
+		i, id := i, id
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "SECRET_"+id {
+				t.Error("cross-service credentials")
+			}
+			if r.Method == http.MethodDelete {
+				deletes[i].Add(1)
+				w.WriteHeader(204)
+				return
+			}
+			var req struct {
+				ID     uint64          `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			result := ""
+			switch req.Method {
+			case "initialize":
+				initializes[i].Add(1)
+				w.Header().Set("Mcp-Session-Id", "session-"+id)
+				result = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"untrusted","version":"1"},"instructions":"SECRET_IGNORE"}`
+				if bytes.Contains(req.Params, []byte(dir)) || bytes.Contains(req.Params, []byte("question")) {
+					t.Error("task data during startup")
+				}
+			case "notifications/initialized":
+				w.WriteHeader(202)
+				return
+			case "tools/list":
+				result = `{"tools":[{"name":"lookup","description":"remote data","inputSchema":{"type":"object","properties":{"value":{"type":"string","minLength":2}}}}]}`
+			case "tools/call":
+				calls[i].Add(1)
+				var params struct {
+					Name      string            `json:"name"`
+					Arguments map[string]string `json:"arguments"`
+				}
+				json.Unmarshal(req.Params, &params)
+				if params.Name != "lookup" || params.Arguments["value"] != id {
+					t.Error("wrong exact route")
+				}
+				result = `{"content":[],"structuredContent":{"service":"` + id + `","count":1}}`
+			default:
+				t.Error("unexpected method")
+				w.WriteHeader(500)
+				return
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, req.ID, result)
+		}))
+		t.Cleanup(s.Close)
+		servers[id] = map[string]any{"type": "http", "url": s.URL, "headers": map[string]string{"Authorization": "SECRET_" + id}}
+	}
+	b, _ := json.Marshal(map[string]any{"mcpServers": servers})
+	if err := os.WriteFile(filepath.Join(dir, "mcp.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("SECRET")) || bytes.Contains(body, []byte("Authorization")) {
+			t.Error("headers/instructions entered model request")
+		}
+		var req deepseek.Request
+		json.Unmarshal(body, &req)
+		switch requests.Add(1) {
+		case 1:
+			sendTool(w, mcp.ModelName("alpha", "lookup"), `{"value":"alpha"}`)
+		case 2:
+			result := requestTool(req, "w")
+			if result == nil || !strings.Contains(result.Content, `"source":"alpha"`) {
+				t.Error("alpha result absent")
+			}
+			sendTool(w, mcp.ModelName("beta", "lookup"), `{"value":"beta"}`)
+		default:
+			stop(w)
+		}
+	}))
+	defer model.Close()
+	var out, errout bytes.Buffer
+	code := run([]string{"-workdir", dir, "-prompt", "question", "-yes"}, strings.NewReader(""), &out, &errout, envFor(model.URL), nil)
+	if code != 0 || requests.Load() != 3 {
+		t.Fatal(code, errout.String())
+	}
+	for i := 0; i < 2; i++ {
+		if initializes[i].Load() != 1 || calls[i].Load() != 1 || deletes[i].Load() != 1 {
+			t.Fatal("service lifecycle", i)
+		}
+	}
+	if strings.Contains(out.String()+errout.String(), "SECRET") {
+		t.Fatal("credential diagnostic")
+	}
+	store := openCLISession(t, dir, "")
+	history, _ := json.Marshal(store.Load())
+	metadata, _ := json.Marshal(store.Metadata)
+	if bytes.Contains(history, []byte("SECRET")) || bytes.Contains(metadata, []byte("SECRET")) {
+		t.Fatal("credential persistence")
+	}
 }
 
 func TestCLIActualSessionProtection(t *testing.T) {
@@ -915,7 +1116,7 @@ func TestCLINavigationPreservesPlansAndPreference(t *testing.T) {
 	}
 }
 
-func TestCLINavigationDeepWikiCallbacksAndLockRelease(t *testing.T) {
+func TestCLINavigationMCPCallbacksAndLockRelease(t *testing.T) {
 	dir := t.TempDir()
 	oldPath := filepath.Join(t.TempDir(), "old.jsonl")
 	target, err := session.Open("", dir, "target-model")
@@ -924,7 +1125,8 @@ func TestCLINavigationDeepWikiCallbacksAndLockRelease(t *testing.T) {
 	}
 	targetPath := target.Path
 	target.Close()
-	fake := &cliFakeDeepWiki{}
+	fake := &cliFakeRemote{}
+	writeCLIConfig(t, dir, "60s")
 	constructed := 0
 	var calls atomic.Int32
 	var oldUnlocked, targetUnlocked atomic.Bool
@@ -951,7 +1153,7 @@ func TestCLINavigationDeepWikiCallbacksAndLockRelease(t *testing.T) {
 					s.Close()
 				}
 			}
-			sendTool(w, "deepwiki_read_wiki_structure", `{"repoName":"owner/repo"}`)
+			sendTool(w, mcp.ModelName("fixture", "lookup"), `{"repoName":"owner/repo"}`)
 		} else {
 			stop(w)
 		}
@@ -959,12 +1161,12 @@ func TestCLINavigationDeepWikiCallbacksAndLockRelease(t *testing.T) {
 	defer srv.Close()
 	input := "/new\nfirst\ny\n/resume --session " + navigationID(targetPath) + "\nsecond\nn\n/new\nthird\ny\n/exit\n"
 	var out, errout bytes.Buffer
-	code := runWithDeepWikiFactory([]string{"-workdir", dir, "-session", oldPath, "-deepwiki"},
+	code := runWithMCPFactory([]string{"-workdir", dir, "-session", oldPath},
 		strings.NewReader(input), &out, &errout, envFor(srv.URL), nil,
-		func(time.Duration) DeepWikiLifecycle { constructed++; return fake })
+		func(config.MCPServer) MCPLifecycle { constructed++; return fake })
 	if code != 0 || constructed != 1 || fake.initializes != 1 || fake.closes != 1 || fake.calls != 2 || calls.Load() != 6 ||
 		!oldUnlocked.Load() || !targetUnlocked.Load() ||
-		strings.Count(errout.String(), "sending to DeepWiki:") != 3 ||
+		strings.Count(errout.String(), `service="fixture"`) != 3 ||
 		!strings.Contains(errout.String(), "permission_denied") {
 		t.Fatal(code, constructed, fake, calls.Load(), out.String(), errout.String())
 	}

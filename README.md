@@ -60,7 +60,7 @@ export DEEPSEEK_API_KEY='你的 API Key'
 
 ID 是文件名去掉 `.jsonl`，不是列表序号；不支持模糊匹配、路径、目录、符号链接或特殊文件。`/new` 和 `/list` 不接受参数。列表按文件名倒序，只扫描默认目录的直接子级普通 `.jsonl` 文件；预览取第一条原始 user 消息（不按标点切句），控制字符和换行安全转义并限制长度，没有用户消息显示占位文字。单个不可读或损坏文件独立提示，其余继续列出。列表不取写锁、不改权限、不修复残缺尾行；不存在目录时显示空列表，不创建目录。找到第一条用户消息后即停止读取，因此预览成功不保证后续日志可恢复。
 
-三个导航命令本身均不请求模型，恢复后等待下一条输入。历史以原有 system/user/assistant/tool 消息、工具调用 ID、压缩检查点和 workflow 结构恢复，不包装成新的 user prompt；继续追加原 JSONL。`/new` 使用本次启动配置的模型并刷新项目上下文，`/resume` 使用目标会话的模型和原始 system 上下文；授权、超时、压缩配置与 DeepWiki 开关沿用本次启动设置。DeepWiki 连接在进程内复用，不因切换重复联网发现。
+三个导航命令本身均不请求模型，恢复后等待下一条输入。历史以原有 system/user/assistant/tool 消息、工具调用 ID、压缩检查点和 workflow 结构恢复，不包装成新的 user prompt；继续追加原 JSONL。`/new` 使用本次启动配置的模型并刷新项目上下文，`/resume` 使用目标会话的模型和原始 system 上下文；授权、超时、压缩配置与 MCP 配置沿用本次启动设置。MCP 连接和工具快照在进程内复用，不因切换重复联网发现。
 
 切换保留当前新任务模式偏好，也保留离开和恢复会话的待审方案；恢复待审会话先显示方案，只有显式 `/execute` 才批准。原会话消息已逐条落盘，无需额外保存；成功切换释放旧文件锁，退出释放当前锁。恢复当前会话直接提示，不重复取锁。目标不存在、为空、被锁定、损坏、工作目录不匹配或初始化失败时保留当前会话；原有恢复可能裁剪目标残缺尾行或追加 interrupted/workflow 记录，这些目标写入不回滚。若旧文件关闭失败则停止交互并清理候选。
 
@@ -179,41 +179,61 @@ description: 用于运行项目测试、诊断失败并验证修复。
 
 恢复会话直接使用已保存的索引，不重新扫描，旧的无索引会话也不会自动升级。新增、修改或删除 Skill 后需新建会话刷新索引。索引是快照，但之后 read 的正文来自当前磁盘；文件消失会返回工具错误，已读取的历史结果仍保存在会话中。目录检查不是防御恶意并发文件替换的完整沙箱。
 
-## DeepWiki 远程 MCP
+## 配置驱动的远程 MCP
 
-默认关闭，通过启动参数显式开启：
+默认读取已解析真实工作目录根部的 `mcp.json`。文件不存在时不创建 MCP 客户端、不进行 MCP 联网；空 `mcpServers` 或全部 disabled 也不会连接。DeepWiki 与其他服务使用相同配置入口，例如：
 
-```sh
-./pigo -workdir /path/to/project -deepwiki
-./pigo -workdir /path/to/project -deepwiki -deepwiki-timeout 90s
+```json
+{
+  "mcpServers": {
+    "deepwiki": {
+      "type": "http",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "timeout": "60s"
+    },
+    "catalog": {
+      "type": "http",
+      "url": "https://catalog.example.com/mcp",
+      "headers": {"Authorization": "Bearer YOUR_TOKEN"},
+      "disabled": true
+    }
+  }
+}
 ```
 
-仅连接固定公开服务 `https://mcp.deepwiki.com/mcp`，使用 MCP `2025-06-18` 的 Streamable HTTP 子集，支持 POST JSON 或 JSON-RPC SSE 响应。无需 DeepWiki 认证；不是通用 MCP 客户端，不支持任意服务器、stdio、旧 `/sse`、OAuth、私有 Devin 工具或运行时 `/mcp` 配置。
+```sh
+./pigo -workdir /path/to/project
+./pigo -workdir /path/to/project -mcp-config /path/to/connections.json
+```
 
-| 模型侧工具 | 参数 |
-|---|---|
-| `deepwiki_read_wiki_structure` | `repoName: string` |
-| `deepwiki_read_wiki_contents` | `repoName: string` |
-| `deepwiki_ask_wiki_question` | `repoName: string` 或 `string[]`，`question: string` |
+`-mcp-config PATH` 只读取指定的单个文件，相对路径相对**启动时 CWD**，与 `-workdir` 无关；显式文件缺失报错。不向父目录/home 搜索，不合并文件，不支持动态重载。新增服务或修改配置后重启进程。旧 `-deepwiki`、`-deepwiki-timeout` 参数已移除，没有兼容别名。
 
-`repoName` 使用 GitHub `owner/repo` 格式，不接受 URL、绝对路径或穿越；owner 最多 39 字符，不能以连字符开头/结尾或包含连续连字符，完整名称最多 256 字节。问答数组必须有 1–10 个仓库；问题非空、最多 16 KiB，允许正常换行但拒绝控制符；参数 JSON 最多 32 KiB。客户端检查格式，不查询仓库是否存在或公开；服务面向公开仓库，仓库收录和回答可用性由提供方决定。不提供旧 `ask_question` 别名。
+配置最多 256 KiB，必须为普通文件；严格拒绝重复 JSON 键、未知字段、尾随 JSON、无效编码或过深结构。服务 ID 匹配 `[a-z][a-z0-9_]{0,23}`，最多 8 个（含 disabled），按 ID 排序初始化。`type` 仅支持 `http`，`timeout` 默认为 `60s`，要求 `0 < timeout <= 300s`；`disabled` 默认 false，禁用服务仍校验配置。
+
+URL 仅允许 HTTPS 或 loopback HTTP，拒绝 userinfo/query/fragment，禁止重定向，保持 TLS 验证。`headers` 仅支持静态字符串值，没有环境变量模板；最多 32 个，总计最多 16 KiB，不允许非法名称、大小写重复、CR/LF 或覆盖协议字段（Host、Content-Type、Accept、MCP-Protocol-Version、Mcp-Session-Id 等）。**含认证 headers 的配置不能提交 Git**；本仓库忽略根部 `mcp.json`，其他配置路径需自行排除。
+
+每服务发现通用远程工具，模型名为 `mcp_<serverID>_<SHA-256 远程原名的前16位十六进制摘要>`，同名远程工具可由不同服务分别暴露。精确路由表保存原名，描述中也保留原名；名称冲突启动失败。远程说明和 schema 是不可信元数据，initialize instructions 被忽略，readOnlyHint 不作为授权依据。
+
+inputSchema 必须是有界、结构合法的 object schema，保留约束，不静默删除模型不支持的字段；只接受本地片段引用，不进行网络解引用。本地调用前仅检查参数为合法 JSON object，最大 32 KiB，拒绝重复键、无效编码和过深结构；**不实现完整 JSON Schema 语义校验**，required/type/业务约束由服务检查。模型拒绝 schema 时明确失败。整批预检只保证 JSON 与路由有效，远程执行不是事务。
 
 ### 联网、授权与数据流
 
-- `-deepwiki` 允许启动时进行 initialize/initialized/tools/list 元数据联网，不发送任务问题、项目源码或工作目录，不逐次询问。这在 `plan` 模式也会发生；不启用时不创建 DeepWiki 客户端、不联系该服务。模型请求仍会联系 DeepSeek。
+- 存在有效的启用配置即允许启动时向各服务发送配置 headers 并进行 initialize/initialized/tools/list 元数据联网，不发送任务问题、项目源码或工作目录，不逐次询问。**这在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
 - `plan` 仍仅允许本地 `read` 和 `propose_plan`；待审、终态也禁止远程工具。远程 `readOnlyHint` 不会解除门禁。
-- auto、直接 execute 和批准后的 execute 中，每次远程工具调用都需普通授权，提示展示将发送的仓库和问题。`-yes` 可跳过该确认，但不能批准方案或绕过计划门禁；单次任务未加 `-yes` 时远程调用被拒绝。
-- 仓库名和问答问题会发送给 DeepWiki；远程工具参数、结果会保存在本地 JSONL，后续模型请求和历史摘要会将相关历史发送给 DeepSeek。不要把密钥、私有源码或其他敏感信息放入问题。结果是低权限不可信资料，不是系统指令或新授权。
+- auto、直接 execute 和批准后的 execute 中，每次远程工具调用都需普通授权，提示展示可信服务 ID、origin、远程工具原名和转义有界参数，不显示 headers。`-yes` 可跳过该确认，但不能批准方案或绕过计划门禁；单次任务未加 `-yes` 时远程调用被拒绝。
+- 调用参数发送到对应服务；参数、结果保存在本地 JSONL，后续模型请求和历史摘要会将相关历史发送给 DeepSeek。headers 不主动放入模型定义、会话 metadata 或诊断，但服务若在正文中回显凭据，不提供自动秘密过滤。不要把密钥或私有源码放入不可信服务的参数。结果是低权限不可信资料，不是系统指令或新授权。
 
 ### 协议与结果边界
 
-初始化发现全部校验通过才发布工具快照，不兼容版本/schema、缺少必需工具或初始化失败会明确停止。每个进程重新发现；启用开关、超时和连接 session ID 不从会话恢复，恢复后是否启用取决于本次参数。历史远程工具调用仍可恢复，但 pending 仅补 interrupted，不自动重放。
+使用 MCP `2025-06-18` 的 Streamable HTTP POST 子集，支持 JSON 或 JSON-RPC SSE 响应；不支持 stdio、旧 HTTP+SSE、OAuth、后台 GET 事件流、服务端反向请求，不宣称兼容全部 MCP 服务。
 
-HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；工具发现最多 8 页/64 工具，接纳的三个工具定义及相关 schema/描述最多 64 KiB。仅支持文本 content，按顺序拼接；文本为空时可使用 `structuredContent.result`。不下载或解引用 image/audio/resource 等内容，遇到不支持类型明确失败。结果文本最多 64 KiB，在 UTF-8 边界截断并标记；`isError` 保留有界正文并作为工具失败处理，传输/RPC 错误分类报告。终端不直接打印远程错误正文、headers 或 session ID，授权参数安全转义并有界展示。
+全部启用服务发现成功后才构造 Agent，任一失败启动停止并逆序关闭所有已创建客户端（包含失败初始化持有的 session）。每进程发现一次；配置和 session ID 不从历史恢复，`/new`、`/resume` 复用本次连接和工具快照。旧 DeepWiki 调用日志仍可恢复，pending 仅补 interrupted，不自动重放。
 
-请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；关闭最多等待 3 秒，有连接 session 时尝试 DELETE，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。
+HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每服务最多 8 页/64 工具、64 KiB 定义快照。所有服务累计工具数量加本地/工作流工具不超过 128，累计定义预算 256 KiB（预留工作流定义空间），超限启动失败。
 
-官方文档说明服务免费且无需认证，但不保证永久免费或无速率限制，使用以提供方政策为准。已做真实只读初始化/工具列表核验；工具问答与结果转换使用本地 fixtures 测试，尚未调用真实 `tools/call` 验证回答效果。DeepSeek 正常任务与摘要请求仍可能收费。
+仅支持文本 content，按原顺序拼接；文本为空时将一般 structuredContent 对象序列化为 JSON 文本。不下载或解引用 image/audio/resource 等内容，遇到不支持类型明确失败。结果 source 使用本地服务 ID；输出共享 64 KiB 预算，在 UTF-8 边界截断并标记。`isError` 保留有界正文；传输/RPC 错误只分类报告，终端不直接打印远程错误正文、headers 或 session ID。
+
+请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，有连接 session 时尝试 DELETE，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
 
 ## 配置
 
@@ -232,8 +252,7 @@ HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；工�
 | `-compact-target` | 默认 `524288` 字节；要求 `0 < target < trigger < 1048576` |
 | `-request-timeout` | 每次模型请求总超时 `120s` |
 | `-bash-timeout` | 默认 `60s`，最大 `300s`；工具可指定 1–300 秒覆盖值 |
-| `-deepwiki` | 默认关闭；开启时启动发现固定 DeepWiki 服务，每次工具调用仍需授权 |
-| `-deepwiki-timeout` | 默认 `60s`；要求 `0 < timeout <= 300s`，即使未开启也校验 |
+| `-mcp-config` | 默认真实 workdir 下的 `mcp.json`；显式相对路径按启动 CWD 解析，缺失报错 |
 
 API Key 只从 `DEEPSEEK_API_KEY` 读取，不写入会话。普通参数 flag 优先于环境变量；会话恢复的模型以会话元数据为准。使用 `-h` 查看简要帮助。
 
@@ -268,6 +287,6 @@ go vet ./...
 go build ./cmd/pigo
 ```
 
-测试使用临时目录、fake 模型和 `httptest` 模拟 DeepSeek/MCP，覆盖流式协议、工具授权、路径边界、进程组取消、会话恢复、计划门禁、上下文压缩、DeepWiki 协议/结果及 CLI。测试不需要 API Key，也不调用付费 API 或真实 DeepWiki 工具。当前已通过 macOS 测试和 Linux 交叉构建，尚未完成真实 DeepSeek API、DeepWiki 问答与 Linux 运行验证。
+测试使用临时目录、fake 模型和 `httptest` 模拟 DeepSeek/MCP，覆盖严格配置、双服务 headers 隔离和精确路由、协议与结果边界、初始化清理、工具授权、路径边界、进程组取消、会话恢复、计划门禁、上下文压缩及 CLI。测试不需要真实 API Key，不调用付费模型或真实 MCP。本次未进行真实服务兼容性或 Linux 运行验证。
 
-实现结构：`cmd/pigo` 负责 CLI，`internal/config` 负责配置，`internal/deepseek` 负责模型协议与 HTTP，`internal/mcp` 独立管理固定 DeepWiki 协议、发现、校验和调用，`internal/tools` 负责工具及授权门禁，`internal/session` 负责 JSONL，`internal/skill` 独立管理 Skill 发现、解析、校验和索引，`internal/agent` 管理 Agent 行为与循环，并单向调用 Skill 包组织初始提示。
+实现结构：`cmd/pigo` 负责 CLI 与多服务生命周期，`internal/config` 负责参数与 MCP 文件配置，`internal/deepseek` 负责模型协议与 HTTP，`internal/mcp` 独立管理通用 HTTP MCP 协议、发现、校验和调用，`internal/tools` 负责工具快照、精确路由及授权门禁，`internal/session` 负责 JSONL，`internal/skill` 独立管理 Skill 发现、解析、校验和索引，`internal/agent` 管理 Agent 行为与循环，并单向调用 Skill 包组织初始提示。

@@ -17,9 +17,9 @@ type Config struct {
 	Workdir, Prompt, Session, Model, BaseURL string
 	Mode                                     string
 	APIKey                                   string `json:"-"`
+	MCPConfig                                string
+	MCPServers                               []MCPServer `json:"-"`
 	Yes                                      bool
-	DeepWiki                                 bool
-	DeepWikiTimeout                          time.Duration
 	MaxSteps                                 int
 	AutoCompact                              bool
 	CompactTrigger, CompactTarget            int
@@ -38,6 +38,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		return fallback
 	}
 	f.StringVar(&c.Workdir, "workdir", ".", "project directory")
+	f.StringVar(&c.MCPConfig, "mcp-config", "", "single MCP config file (relative to startup CWD); default workdir/mcp.json")
 	f.StringVar(&c.Prompt, "prompt", "", "single prompt")
 	f.StringVar(&c.Session, "session", "", "resume JSONL session")
 	f.StringVar(&c.Mode, "mode", "auto", "session mode: auto|plan|execute (not tool authorization)")
@@ -50,8 +51,6 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	f.IntVar(&c.CompactTarget, "compact-target", 524288, "compaction target bytes (messages JSON plus tools JSON)")
 	f.DurationVar(&c.RequestTimeout, "request-timeout", 120*time.Second, "request timeout")
 	f.DurationVar(&c.BashTimeout, "bash-timeout", 60*time.Second, "bash timeout")
-	f.BoolVar(&c.DeepWiki, "deepwiki", false, "enable fixed public DeepWiki metadata discovery and authorized tools")
-	f.DurationVar(&c.DeepWikiTimeout, "deepwiki-timeout", 60*time.Second, "DeepWiki timeout (>0, <=300s)")
 	if err := f.Parse(args); err != nil {
 		return c, err
 	}
@@ -65,9 +64,6 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	if c.MaxSteps <= 0 || c.RequestTimeout <= 0 || c.BashTimeout <= 0 || c.BashTimeout > 300*time.Second {
 		return c, errors.New("invalid limits or timeout (bash maximum 300s)")
-	}
-	if c.DeepWikiTimeout <= 0 || c.DeepWikiTimeout > 300*time.Second {
-		return c, errors.New("DeepWiki timeout must be >0 and <=300s")
 	}
 	if c.CompactTarget <= 0 || c.CompactTarget >= c.CompactTrigger || c.CompactTrigger >= 1048576 {
 		return c, errors.New("compaction budgets require 0 < target < trigger < 1048576 bytes")
@@ -92,6 +88,27 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	st, err := os.Stat(c.Workdir)
 	if err != nil || !st.IsDir() {
 		return c, errors.New("workdir must be a directory")
+	}
+	explicit := false
+	f.Visit(func(v *flag.Flag) {
+		if v.Name == "mcp-config" {
+			explicit = true
+		}
+	})
+	if explicit {
+		if c.MCPConfig == "" {
+			return c, errors.New("mcp-config: path is empty")
+		}
+		c.MCPConfig, err = filepath.Abs(c.MCPConfig)
+		if err != nil {
+			return c, errors.New("mcp-config: cannot resolve path")
+		}
+	} else {
+		c.MCPConfig = filepath.Join(c.Workdir, "mcp.json")
+	}
+	c.MCPServers, err = LoadMCP(c.MCPConfig, explicit)
+	if err != nil {
+		return c, err
 	}
 	c.APIKey = getenv("DEEPSEEK_API_KEY")
 	if strings.TrimSpace(c.APIKey) == "" {

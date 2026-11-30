@@ -4,6 +4,7 @@
 # Local agent sessions and executable
 /.pigo/
 /pigo
+/mcp.json
 
 # Binaries for programs and plugins
 *.exe

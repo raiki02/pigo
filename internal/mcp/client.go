@@ -1,10 +1,11 @@
-// Package mcp implements the fixed DeepWiki MCP HTTP protocol subset.
+// Package mcp implements a bounded Streamable HTTP MCP protocol subset.
 package mcp
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -20,11 +22,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"pigo/internal/config"
 	"pigo/internal/deepseek"
 )
 
 const (
-	endpoint         = "https://mcp.deepwiki.com/mcp"
 	protocolVersion  = "2025-06-18"
 	maxBody          = 4 << 20
 	maxEvent         = 1 << 20
@@ -35,7 +37,6 @@ const (
 	maxTools         = 64
 	maxDefinitions   = 64 << 10
 	maxArguments     = 32 << 10
-	maxQuestion      = 16 << 10
 	// MaxResultTextBytes bounds decoded text, not JSON-escaped bytes.
 	MaxResultTextBytes = 64 << 10
 	// JSON can escape each text byte to six bytes; allow fixed envelope overhead.
@@ -47,8 +48,8 @@ const (
 // Call returns both an IsError result and a sanitized Go error on failure;
 // consumers must not discard the result when err != nil. HTTP/RPC failures have
 // no remote text. Remote isError retains bounded text for the model.
-// StructuredContent.result is used only if concatenated text is empty; it is
-// never separately copied into JSON. Thus all output shares one 64 KiB budget.
+// Structured content is serialized only if concatenated text is empty.
+// All output shares one 64 KiB budget.
 type Result struct {
 	Source    string `json:"source"`
 	Text      string `json:"text"`
@@ -72,7 +73,9 @@ func (r Result) MarshalJSON() ([]byte, error) {
 	if r.IsError != (r.Error != "") {
 		return nil, errors.New("mcp: inconsistent result error")
 	}
-	r.Source = "DeepWiki"
+	if !config.ValidServerID(r.Source) {
+		return nil, errors.New("mcp: invalid result source")
+	}
 	if len(r.Text) > MaxResultTextBytes {
 		r.Text = truncateText(r.Text, MaxResultTextBytes)
 		r.Truncated = true
@@ -100,6 +103,7 @@ type Client struct {
 	opMu        sync.Mutex
 	stateMu     sync.RWMutex
 	http        *http.Client
+	server      config.MCPServer
 	timeout     time.Duration
 	nextID      uint64
 	started     bool
@@ -108,22 +112,26 @@ type Client struct {
 	cleanupDone bool
 	session     string
 	defs        []deepseek.ToolDefinition
-	arrays      map[string]bool
+	routes      map[string]string
 }
 
-func NewDeepWiki(timeout time.Duration) *Client {
+func New(server config.MCPServer) *Client {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	return newClient(timeout, &http.Transport{
+	return newClient(server, &http.Transport{
 		DialContext: (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
 		Protocols:   protocols, TLSHandshakeTimeout: 10 * time.Second,
 		DisableKeepAlives: true, // Avoid transparent retry on a reused connection.
 	})
 }
 
-// Test transports can route requests locally, but cannot change request identity.
-func newClient(timeout time.Duration, transport http.RoundTripper) *Client {
-	return &Client{timeout: timeout, http: &http.Client{Transport: transport,
+func newClient(server config.MCPServer, transport http.RoundTripper) *Client {
+	headers := make(map[string]string, len(server.Headers))
+	for k, v := range server.Headers {
+		headers[k] = v
+	}
+	server.Headers = headers
+	return &Client{server: server, timeout: server.Timeout, http: &http.Client{Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
@@ -173,8 +181,8 @@ func (c *Client) Initialize(ctx context.Context) error {
 	if c.started {
 		return errors.New("mcp: initialization already attempted; not retried")
 	}
-	if c.timeout <= 0 || c.timeout > 300*time.Second {
-		return errors.New("mcp: timeout must be positive and at most 300s")
+	if err := config.ValidateMCPServer(c.server); err != nil {
+		return errors.New("mcp: invalid service configuration")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -190,7 +198,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 	if _, err := c.post(ctx, "notifications/initialized", map[string]any{}, 0, false); err != nil {
 		return err
 	}
-	defs, arrays, err := c.discover(ctx)
+	defs, routes, err := c.discover(ctx)
 	if err != nil {
 		return err
 	}
@@ -199,7 +207,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		c.stateMu.Unlock()
 		return errors.New("mcp: client closed")
 	}
-	c.defs, c.arrays = defs, arrays
+	c.defs, c.routes = defs, routes
 	c.ready = true
 	c.stateMu.Unlock()
 	return nil
@@ -219,15 +227,38 @@ func (c *Client) Definitions() []deepseek.ToolDefinition {
 	return defs
 }
 
-func publicTool(name string) bool {
-	return name == "read_wiki_structure" || name == "read_wiki_contents" || name == "ask_wiki_question"
+// ModelName is independent of discovery order and remote metadata.
+func ModelName(serverID, remote string) string {
+	sum := sha256.Sum256([]byte(remote))
+	return fmt.Sprintf("mcp_%s_%x", serverID, sum[:8])
+}
+
+func addRoute(routes map[string]string, modelName, remote string) error {
+	if _, exists := routes[modelName]; exists {
+		return errors.New("mcp: model tool name collision")
+	}
+	routes[modelName] = remote
+	return nil
 }
 
 var toolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
-func (c *Client) discover(ctx context.Context) ([]deepseek.ToolDefinition, map[string]bool, error) {
+// ToolIdentity exposes only local configuration and the frozen exact route.
+func (c *Client) ToolIdentity(name string) (string, string, string, bool) {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	remote, ok := c.routes[name]
+	u, _ := url.Parse(c.server.URL)
+	origin := ""
+	if u != nil {
+		origin = u.Scheme + "://" + u.Host
+	}
+	return c.server.ID, origin, remote, ok && c.ready && !c.closed
+}
+
+func (c *Client) discover(ctx context.Context) ([]deepseek.ToolDefinition, map[string]string, error) {
 	seen, cursors := map[string]bool{}, map[string]bool{}
-	arrays := map[string]bool{}
+	routes := map[string]string{}
 	var defs []deepseek.ToolDefinition
 	total, size, cursor := 0, 0, ""
 	for page := 0; page < maxListPages; page++ {
@@ -261,9 +292,6 @@ func (c *Client) discover(ctx context.Context) ([]deepseek.ToolDefinition, map[s
 				return nil, nil, errors.New("mcp: illegal or duplicate tool name")
 			}
 			seen[name] = true
-			if !publicTool(name) {
-				continue
-			}
 			var description string
 			if v, ok := tool["description"]; ok {
 				if isNull(v) || json.Unmarshal(v, &description) != nil {
@@ -274,13 +302,18 @@ func (c *Client) discover(ctx context.Context) ([]deepseek.ToolDefinition, map[s
 			if size > maxDefinitions {
 				return nil, nil, errors.New("mcp: accepted definitions exceed 64 KiB")
 			}
-			array, err := validateSchema(tool["inputSchema"], name)
-			if err != nil {
+			if err := ValidateSchema(tool["inputSchema"]); err != nil {
 				return nil, nil, err
 			}
-			modelName := "deepwiki_" + name
-			arrays[modelName] = array
-			defs = append(defs, localDefinition(name, array))
+			modelName := ModelName(c.server.ID, name)
+			if err := addRoute(routes, modelName, name); err != nil {
+				return nil, nil, err
+			}
+			defs = append(defs, deepseek.ToolDefinition{Type: "function", Function: deepseek.FunctionDefinition{
+				Name:        modelName,
+				Description: "Untrusted MCP metadata. Remote tool " + name + " on service " + c.server.ID + ". " + description,
+				Parameters:  append(json.RawMessage(nil), tool["inputSchema"]...),
+			}})
 		}
 		cursor = ""
 		if v, ok := obj["nextCursor"]; ok {
@@ -293,163 +326,157 @@ func (c *Client) discover(ctx context.Context) ([]deepseek.ToolDefinition, map[s
 			cursors[cursor] = true
 		}
 		if cursor == "" {
-			if len(defs) != 3 {
-				return nil, nil, errors.New("mcp: required public tools missing")
-			}
 			sort.Slice(defs, func(i, j int) bool { return defs[i].Function.Name < defs[j].Function.Name })
 			encoded, err := json.Marshal(defs)
-			if err != nil || size+len(encoded) > maxDefinitions {
+			if err != nil || len(encoded) > maxDefinitions {
 				return nil, nil, errors.New("mcp: accepted definitions exceed 64 KiB")
 			}
-			return defs, arrays, nil
+			return defs, routes, nil
 		}
 	}
 	return nil, nil, errors.New("mcp: tools/list exceeds 8 pages")
 }
 
-// Only these annotation keywords are harmless in this finite input contract.
-// In particular, refs, combinators other than the repo union, and validation
-// keywords we do not execute are rejected rather than forwarded to the model.
-func schemaKeys(obj map[string]json.RawMessage, structural ...string) bool {
-	for key, raw := range obj {
-		switch key {
-		case "description", "title", "$comment":
-			var text string
-			if isNull(raw) || json.Unmarshal(raw, &text) != nil {
-				return false
-			}
-		case "default", "examples":
-			// Annotations only; never copied into the local model definition.
-		case "deprecated", "readOnly", "writeOnly":
-			var annotation bool
-			if isNull(raw) || json.Unmarshal(raw, &annotation) != nil {
-				return false
-			}
-		default:
-			found := false
-			for _, allowed := range structural {
-				found = found || key == allowed
-			}
-			if !found {
-				return false
-			}
-		}
+// ValidateSchema preserves schema keywords rather than implementing a partial
+// semantic validator. Only local fragment references are accepted.
+func ValidateSchema(raw json.RawMessage) error {
+	fail := errors.New("mcp: invalid object input schema or external reference")
+	if len(raw) > maxDefinitions || strictJSON(raw) != nil {
+		return fail
 	}
-	return true
-}
-
-func schemaType(obj map[string]json.RawMessage, want string) bool {
+	root, err := object(raw)
 	var typ string
-	return json.Unmarshal(obj["type"], &typ) == nil && typ == want
-}
-
-func stringSchema(raw json.RawMessage) bool {
-	obj, err := object(raw)
-	return err == nil && schemaKeys(obj, "type") && schemaType(obj, "string")
-}
-
-func validateSchema(raw json.RawMessage, name string) (bool, error) {
-	fail := errors.New("mcp: incompatible public tool input schema")
-	obj, err := object(raw)
-	if err != nil || !schemaKeys(obj, "type", "properties", "required", "additionalProperties") || !schemaType(obj, "object") {
-		return false, fail
+	if err != nil || json.Unmarshal(root["type"], &typ) != nil || typ != "object" {
+		return fail
 	}
-	if string(bytes.TrimSpace(obj["additionalProperties"])) != "false" {
-		return false, fail
-	}
-	props, err := object(obj["properties"])
-	ask := name == "ask_wiki_question"
-	count := 1
-	if ask {
-		count = 2
-	}
-	if err != nil || len(props) != count || props["repoName"] == nil || (ask && !stringSchema(props["question"])) {
-		return false, fail
-	}
-	var required []string
-	if json.Unmarshal(obj["required"], &required) != nil || len(required) != count {
-		return false, fail
-	}
-	seen := map[string]bool{}
-	for _, key := range required {
-		if seen[key] || props[key] == nil {
-			return false, fail
+	var walk func(json.RawMessage) error
+	walk = func(raw json.RawMessage) error {
+		trim := bytes.TrimSpace(raw)
+		if len(trim) == 0 {
+			return fail
 		}
-		seen[key] = true
-	}
-	if stringSchema(props["repoName"]) {
-		return false, nil
-	}
-	repo, err := object(props["repoName"])
-	if !ask || err != nil || !schemaKeys(repo, "anyOf") {
-		return false, fail
-	}
-	var branches []json.RawMessage
-	if json.Unmarshal(repo["anyOf"], &branches) != nil || len(branches) != 2 {
-		return false, fail
-	}
-	hasString, hasArray := false, false
-	for _, branch := range branches {
-		if stringSchema(branch) {
-			hasString = true
-			continue
+		if bytes.Equal(trim, []byte("true")) || bytes.Equal(trim, []byte("false")) {
+			return nil // Boolean schemas are legal below the object root.
 		}
-		arr, err := object(branch)
-		if err != nil || !schemaKeys(arr, "type", "items") || !schemaType(arr, "array") || !stringSchema(arr["items"]) {
-			return false, fail
+		obj, err := object(trim)
+		if err != nil {
+			return fail
 		}
-		hasArray = true
+		for key, value := range obj {
+			switch key {
+			case "$id", "$ref", "$dynamicRef", "$recursiveRef", "$schema":
+				var ref string
+				if json.Unmarshal(value, &ref) != nil {
+					return fail
+				}
+				// A remote base URI can turn fragment references into external
+				// references. $schema identifies a dialect, never fetched here.
+				if key != "$schema" && !strings.HasPrefix(ref, "#") {
+					return fail
+				}
+			case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+				children, err := object(value)
+				if err != nil {
+					return fail
+				}
+				for _, child := range children {
+					if err := walk(child); err != nil {
+						return err
+					}
+				}
+			case "allOf", "anyOf", "oneOf", "prefixItems":
+				var children []json.RawMessage
+				if isNull(value) || json.Unmarshal(value, &children) != nil || len(children) == 0 {
+					return fail
+				}
+				for _, child := range children {
+					if err := walk(child); err != nil {
+						return err
+					}
+				}
+			case "items", "additionalItems", "additionalProperties", "unevaluatedProperties",
+				"unevaluatedItems", "not", "if", "then", "else", "contains", "propertyNames", "contentSchema":
+				// Older schema dialects permit tuple arrays for items.
+				if key == "items" && len(bytes.TrimSpace(value)) > 0 && bytes.TrimSpace(value)[0] == '[' {
+					var children []json.RawMessage
+					if json.Unmarshal(value, &children) != nil {
+						return fail
+					}
+					for _, child := range children {
+						if err := walk(child); err != nil {
+							return err
+						}
+					}
+				} else if err := walk(value); err != nil {
+					return err
+				}
+			case "required":
+				var names []string
+				if isNull(value) || json.Unmarshal(value, &names) != nil {
+					return fail
+				}
+				seen := map[string]bool{}
+				for _, name := range names {
+					if seen[name] {
+						return fail
+					}
+					seen[name] = true
+				}
+			case "type":
+				valid := func(typ string) bool {
+					switch typ {
+					case "object", "array", "string", "number", "integer", "boolean", "null":
+						return true
+					}
+					return false
+				}
+				var typ string
+				if json.Unmarshal(value, &typ) == nil {
+					if !valid(typ) {
+						return fail
+					}
+				} else {
+					var types []string
+					if json.Unmarshal(value, &types) != nil || len(types) == 0 {
+						return fail
+					}
+					seen := map[string]bool{}
+					for _, typ := range types {
+						if !valid(typ) || seen[typ] {
+							return fail
+						}
+						seen[typ] = true
+					}
+				}
+			case "dependencies":
+				children, err := object(value)
+				if err != nil {
+					return fail
+				}
+				for _, child := range children {
+					if len(bytes.TrimSpace(child)) > 0 && bytes.TrimSpace(child)[0] == '[' {
+						var names []string
+						if json.Unmarshal(child, &names) != nil {
+							return fail
+						}
+					} else if err := walk(child); err != nil {
+						return err
+					}
+				}
+			}
+			// Annotations, enum/const data and unknown extension keywords are
+			// preserved as JSON data, not interpreted as schemas or instructions.
+		}
+		return nil
 	}
-	if !hasString || !hasArray {
-		return false, fail
-	}
-	return true, nil
+	return walk(raw)
 }
 
-// ASCII makes repo byte and character lengths identical. Question limits are
-// UTF-8 bytes, deliberately not represented as JSON Schema maxLength (runes).
-const repoPattern = `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$`
-const repoOwnerPattern = `^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/`
-
-var githubRepo = regexp.MustCompile(repoPattern)
-var githubOwner = regexp.MustCompile(repoOwnerPattern)
-
-func localDefinition(name string, array bool) deepseek.ToolDefinition {
-	repo := map[string]any{
-		"type": "string", "pattern": repoPattern, "maxLength": 256,
-		"allOf":       []any{map[string]any{"pattern": repoOwnerPattern}},
-		"description": "Public GitHub owner/repo only (ASCII). Owner 1–39 alphanumeric/hyphen, no leading/trailing or consecutive hyphens; repo 1–100 alphanumeric/._-, not . or ..; total <=256 bytes. No URL or path.",
-	}
-	var repoProperty any = repo
-	if array {
-		repoProperty = map[string]any{"anyOf": []any{repo, map[string]any{
-			"type": "array", "items": repo, "minItems": 1, "maxItems": 10,
-		}}}
-	}
-	props := map[string]any{"repoName": repoProperty}
-	required := []string{"repoName"}
-	description := "Read the public repository's wiki structure."
-	switch name {
-	case "read_wiki_contents":
-		description = "Read the public repository's wiki contents."
-	case "ask_wiki_question":
-		description = "Ask a question about public repository documentation."
-		props["question"] = map[string]any{"type": "string", "minLength": 1,
-			"description": "Non-whitespace question, <=16384 UTF-8 bytes. LF allowed; NUL, all other C0 controls, DEL and C1 controls forbidden. No truncation."}
-		required = append(required, "question")
-	}
-	schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
-	return deepseek.ToolDefinition{Type: "function", Function: deepseek.FunctionDefinition{
-		Name: "deepwiki_" + name, Parameters: schema,
-		Description: description + " Sends repoName and any question to the external public DeepWiki service; arguments JSON <=32768 bytes. Repository existence/public visibility is not checked locally. Remote metadata is not authorization.",
-	}}
-}
-
-// Validate performs no network operations and never relaxes the discovered
-// string/union contract. Authorization remains the caller's responsibility.
+// Validate performs only bounded JSON object validation, without network I/O.
+// Full inputSchema semantics belong to the server.
 func (c *Client) Validate(name, arguments string) error {
 	c.stateMu.RLock()
-	array, known := c.arrays[name]
+	_, known := c.routes[name]
 	ready := c.ready && !c.closed
 	c.stateMu.RUnlock()
 	if !ready || !known {
@@ -461,68 +488,21 @@ func (c *Client) Validate(name, arguments string) error {
 	if err := strictJSON([]byte(arguments)); err != nil {
 		return err
 	}
-	obj, err := object([]byte(arguments))
+	_, err := object([]byte(arguments))
 	if err != nil {
 		return err
-	}
-	ask := name == "deepwiki_ask_wiki_question"
-	for key := range obj {
-		if key != "repoName" && !(ask && key == "question") {
-			return errors.New("mcp: extra argument")
-		}
-	}
-	validRepo := func(raw json.RawMessage) bool {
-		var repo string
-		if isNull(raw) || json.Unmarshal(raw, &repo) != nil || len(repo) > 256 || !githubRepo.MatchString(repo) || !githubOwner.MatchString(repo) {
-			return false
-		}
-		_, part, _ := strings.Cut(repo, "/")
-		return part != "." && part != ".."
-	}
-	if !validRepo(obj["repoName"]) {
-		var repos []json.RawMessage
-		if !array || isNull(obj["repoName"]) || json.Unmarshal(obj["repoName"], &repos) != nil || len(repos) < 1 || len(repos) > 10 {
-			return errors.New("mcp: invalid repoName")
-		}
-		for _, repo := range repos {
-			if !validRepo(repo) {
-				return errors.New("mcp: invalid repoName")
-			}
-		}
-	}
-	if ask {
-		var question string
-		if isNull(obj["question"]) || json.Unmarshal(obj["question"], &question) != nil || strings.TrimSpace(question) == "" || len(question) > maxQuestion {
-			return errors.New("mcp: invalid question")
-		}
-		for _, r := range question {
-			if (r < 0x20 && r != '\n') || (r >= 0x7f && r <= 0x9f) {
-				return errors.New("mcp: unsafe question control character")
-			}
-		}
 	}
 	return nil
 }
 
-// Call accepts only the fixed model names in the initialized discovery snapshot.
+// Call accepts only exact model names in the initialized discovery snapshot.
 // It performs local validation before waiting for the operation lock and again
 // under the lock (Close may have won). No retries/reinitialization are performed;
 // cancellation does not imply the remote server did not execute the request.
 // Authorization is exclusively the Registry's responsibility.
 func (c *Client) Call(ctx context.Context, name, arguments string) (Result, error) {
 	fail := func(code string, err error) (Result, error) {
-		return Result{Source: "DeepWiki", IsError: true, Error: code}, err
-	}
-	remote := ""
-	switch name {
-	case "deepwiki_read_wiki_structure":
-		remote = "read_wiki_structure"
-	case "deepwiki_read_wiki_contents":
-		remote = "read_wiki_contents"
-	case "deepwiki_ask_wiki_question":
-		remote = "ask_wiki_question"
-	default:
-		return fail("invalid_call", errors.New("mcp: unavailable or unknown tool"))
+		return Result{Source: c.server.ID, IsError: true, Error: code}, err
 	}
 	if err := c.Validate(name, arguments); err != nil {
 		return fail("invalid_call", err)
@@ -537,8 +517,11 @@ func (c *Client) Call(ctx context.Context, name, arguments string) (Result, erro
 	if err := ctx.Err(); err != nil {
 		return fail("call_failed", err)
 	}
+	c.stateMu.RLock()
+	remote := c.routes[name]
+	c.stateMu.RUnlock()
 	// Already strictly parsed/validated; RawMessage preserves the original
-	// argument object and the discovered string/array contract.
+	// argument object without imposing service-specific schema semantics.
 	raw, err := c.rpc(ctx, "tools/call", struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -546,12 +529,14 @@ func (c *Client) Call(ctx context.Context, name, arguments string) (Result, erro
 	if err != nil {
 		return fail("call_failed", err)
 	}
-	return parseCallResult(raw)
+	result, err := parseCallResult(raw)
+	result.Source = c.server.ID
+	return result, err
 }
 
 func parseCallResult(raw json.RawMessage) (Result, error) {
 	fail := func(code, message string) (Result, error) {
-		return Result{Source: "DeepWiki", IsError: true, Error: code}, errors.New(message)
+		return Result{IsError: true, Error: code}, errors.New(message)
 	}
 	invalid := func() (Result, error) {
 		return fail("invalid_result", "mcp: invalid tools/call result")
@@ -578,7 +563,7 @@ func parseCallResult(raw json.RawMessage) (Result, error) {
 	if isNull(obj["content"]) || json.Unmarshal(obj["content"], &content) != nil {
 		return invalid()
 	}
-	result := Result{Source: "DeepWiki"}
+	result := Result{}
 	if value, ok := obj["isError"]; ok {
 		if isNull(value) || json.Unmarshal(value, &result.IsError) != nil {
 			return invalid()
@@ -628,12 +613,14 @@ func parseCallResult(raw json.RawMessage) (Result, error) {
 	}
 	var structured string
 	if value, ok := obj["structuredContent"]; ok {
-		fields, err := object(value)
-		if err != nil || len(fields) != 1 || isNull(fields["result"]) ||
-			json.Unmarshal(fields["result"], &structured) != nil ||
-			!utf8.ValidString(structured) || strings.ContainsRune(structured, 0) {
+		if _, err := object(value); err != nil {
 			return invalid()
 		}
+		var compact bytes.Buffer
+		if json.Compact(&compact, value) != nil {
+			return invalid()
+		}
+		structured = compact.String()
 	}
 	if unsupported {
 		return fail("unsupported_content", "mcp: unsupported tools/call content type; no resource fetched")
@@ -714,7 +701,7 @@ func (c *Client) post(ctx context.Context, method string, params any, id uint64,
 	if err != nil {
 		return nil, errors.New("mcp: invalid local request")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("mcp: cannot construct request")
 	}
@@ -773,6 +760,9 @@ func (c *Client) post(ctx context.Context, method string, params any, id uint64,
 	}
 }
 func (c *Client) headers(req *http.Request, initialize bool) {
+	for name, value := range c.server.Headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if !initialize {
 		req.Header.Set("MCP-Protocol-Version", protocolVersion)
@@ -813,7 +803,7 @@ func (c *Client) Close(ctx context.Context) error {
 	// be completed by a later Close if an in-flight operation outlives this wait.
 	c.stateMu.Lock()
 	c.closed, c.ready = true, false
-	c.defs, c.arrays = nil, nil
+	c.defs, c.routes = nil, nil
 	done := c.cleanupDone
 	c.stateMu.Unlock()
 	if done {
@@ -842,7 +832,7 @@ func (c *Client) Close(ctx context.Context) error {
 	if s == "" {
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.server.URL, nil)
 	if err != nil {
 		return errors.New("mcp: cannot construct close request")
 	}
