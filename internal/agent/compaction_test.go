@@ -185,7 +185,7 @@ func TestAutomaticCompactionIncludesEscapedPendingInput(t *testing.T) {
 	a.Compaction.TargetBytes, a.Compaction.TriggerBytes = 900000, 950000
 	a.CompactionEvent = func(event CompactionEvent) { events = append(events, event) }
 	w := session.Workflow{TaskID: 1, Mode: session.ModeAuto, Phase: session.PhaseAutoActive}
-	defs := workflowDefinitions(w)
+	defs := a.workflowDefinitions(w)
 	before, _ := serializedBudget(requestView(history, &deepseek.Message{Role: "user", Content: input},
 		[]requestExtras{{control: workflowControl(w, defs)}}), defs)
 	if before.MessagesBytes <= MaxMessages || len(input) != 64000 {
@@ -808,7 +808,7 @@ func TestWorkflowCompactionRequestBudgetAndIsolation(t *testing.T) {
 					deepseek.Message{Role: "tool", ToolCallID: "r", Content: strings.Repeat("output", 5000)})
 			}
 			history, state := s.Load(), s.LatestWorkflow()
-			defs := workflowDefinitions(w)
+			defs := a.workflowDefinitions(w)
 			extras, err := a.workflowExtras(w, defs)
 			if err != nil {
 				t.Fatal(err)
@@ -866,7 +866,7 @@ func TestWorkflowCompactionRequestBudgetAndIsolation(t *testing.T) {
 			}
 			// Views and defs must not alias any saved snapshot.
 			view[0].Content = "mutated"
-			if !reflect.DeepEqual(history, s.Load()) || !reflect.DeepEqual(defs, workflowDefinitions(w)) {
+			if !reflect.DeepEqual(history, s.Load()) || !reflect.DeepEqual(defs, a.workflowDefinitions(w)) {
 				t.Fatal("request-local data mutated persistent state/definitions")
 			}
 			// A saved reference uses original indexes even after checkpoint.
@@ -923,7 +923,7 @@ func TestWorkflowCompactionMinimumAndActualCandidates(t *testing.T) {
 			}
 			appendHistory(t, s, response("p", "propose_plan", map[string]string{"plan": strings.Repeat("<", 1000)}).Message,
 				deepseek.Message{Role: "tool", ToolCallID: "p", Content: `{"status":"plan_received"}`})
-			defs := workflowDefinitions(w)
+			defs := a.workflowDefinitions(w)
 			extras, err := a.workflowExtras(w, defs)
 			if err != nil {
 				t.Fatal(err)
@@ -968,7 +968,7 @@ func TestWorkflowAutomaticCompactionUsesOnePreparedRequest(t *testing.T) {
 			after = e.AfterBytes
 		}
 	}
-	defs := workflowDefinitions(w)
+	defs := a.workflowDefinitions(w)
 	view, err := a.prepareWorkflowContext(context.Background(), w, defs)
 	budget, _ := serializedBudget(view, defs)
 	if err != nil || calls != 1 || budget.totalBytes() != after || s.LatestCompaction().ThroughMessage != len(s.Load()) {

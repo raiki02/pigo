@@ -25,9 +25,464 @@ import (
 
 	"pigo/internal/agent"
 	"pigo/internal/deepseek"
+	"pigo/internal/mcp"
 	"pigo/internal/session"
 	"pigo/internal/tools"
 )
+
+type cliFakeDeepWiki struct {
+	ready              bool
+	initializes, calls int
+	closes             int
+	defs               []deepseek.ToolDefinition
+	init               func(context.Context) error
+	close              func(context.Context) error
+	call               func(context.Context, string, string) (mcp.Result, error)
+}
+
+func (f *cliFakeDeepWiki) Initialized() bool { return f.ready }
+func (f *cliFakeDeepWiki) Definitions() []deepseek.ToolDefinition {
+	if f.defs != nil {
+		return f.defs
+	}
+	var defs []deepseek.ToolDefinition
+	for _, name := range []string{"deepwiki_read_wiki_structure", "deepwiki_read_wiki_contents", "deepwiki_ask_wiki_question"} {
+		defs = append(defs, deepseek.ToolDefinition{Type: "function", Function: deepseek.FunctionDefinition{
+			Name: name, Parameters: json.RawMessage(`{"type":"object","properties":{"repoName":{"type":"string"},"question":{"type":"string"}},"additionalProperties":false}`),
+		}})
+	}
+	return defs
+}
+func (f *cliFakeDeepWiki) Validate(name, raw string) error {
+	var fields map[string]json.RawMessage
+	if !f.ready || len(raw) > 32<<10 || json.Unmarshal([]byte(raw), &fields) != nil || fields["repoName"] == nil {
+		return errors.New("PRIVATE invalid arguments")
+	}
+	for _, def := range f.Definitions() {
+		if name == def.Function.Name {
+			return nil
+		}
+	}
+	return errors.New("PRIVATE unknown tool")
+}
+func (f *cliFakeDeepWiki) Initialize(ctx context.Context) error {
+	f.initializes++
+	if f.init != nil {
+		if err := f.init(ctx); err != nil {
+			return err
+		}
+	}
+	f.ready = true
+	return nil
+}
+func (f *cliFakeDeepWiki) Call(ctx context.Context, name, raw string) (mcp.Result, error) {
+	f.calls++
+	if f.call != nil {
+		return f.call(ctx, name, raw)
+	}
+	return mcp.Result{Text: "fixture remote data"}, nil
+}
+func (f *cliFakeDeepWiki) Close(ctx context.Context) error {
+	f.closes++
+	f.ready = false
+	if f.close != nil {
+		return f.close(ctx)
+	}
+	return nil
+}
+
+func TestCLIDeepWikiLifecycle(t *testing.T) {
+	for _, mode := range []string{"disabled", "enabled", "init_failure", "invalid_metadata", "timeout", "interrupt", "sigterm", "cleanup_failure", "close_bound"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "fixture.jsonl")
+			var modelCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				modelCalls.Add(1)
+				t.Error("startup/exit must not request model")
+				stop(w)
+			}))
+			defer srv.Close()
+			signals := make(chan os.Signal, 1)
+			constructed := 0
+			fake := &cliFakeDeepWiki{}
+			var initContext context.Context
+			fake.init = func(ctx context.Context) error {
+				initContext = ctx
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > time.Second {
+					t.Error("initialization missing independent timeout")
+				}
+				switch mode {
+				case "init_failure":
+					return errors.New("PRIVATE session/header/remote error \x1b[2J")
+				case "timeout", "interrupt", "sigterm":
+					if mode == "interrupt" {
+						signals <- os.Interrupt
+					} else if mode == "sigterm" {
+						signals <- syscall.SIGTERM
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+			fake.close = func(ctx context.Context) error {
+				if ctx.Err() != nil {
+					t.Error("cleanup inherited canceled root")
+				}
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > 3*time.Second {
+					t.Error("cleanup not bounded to 3s")
+				}
+				if initContext != nil && initContext.Err() == nil {
+					t.Error("initialization context leaked")
+				}
+				if mode == "cleanup_failure" {
+					return errors.New("PRIVATE session/header/remote cleanup error")
+				}
+				if mode == "close_bound" {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+			if mode == "invalid_metadata" {
+				fake.defs = []deepseek.ToolDefinition{{Type: "function"}}
+			}
+			args := []string{"-workdir", dir, "-session", path, "-deepwiki-timeout", "25ms"}
+			if mode != "disabled" {
+				args = append(args, "-deepwiki")
+			}
+			var out, errout bytes.Buffer
+			start := time.Now()
+			code := runWithDeepWikiFactory(args, strings.NewReader("/exit\n"), &out, &errout, envFor(srv.URL), signals, func(timeout time.Duration) DeepWikiLifecycle {
+				constructed++
+				if timeout != 25*time.Millisecond {
+					t.Error("constructor timeout", timeout)
+				}
+				return fake
+			})
+			wantCode, wantConstructed := 0, 1
+			if mode == "disabled" {
+				wantConstructed = 0
+			}
+			switch mode {
+			case "init_failure", "invalid_metadata", "timeout", "interrupt", "sigterm":
+				wantCode = 1
+			}
+			if code != wantCode || constructed != wantConstructed || fake.initializes != wantConstructed || fake.closes != wantConstructed || fake.calls != 0 || modelCalls.Load() != 0 {
+				t.Fatal(code, constructed, fake, errout.String())
+			}
+			if mode == "close_bound" && (time.Since(start) < 3*time.Second || time.Since(start) > 5*time.Second) {
+				t.Fatal("unbounded close", time.Since(start))
+			}
+			display := out.String() + errout.String()
+			if strings.Contains(display, "PRIVATE") || strings.ContainsRune(display, '\x1b') {
+				t.Fatal("remote error leaked", display)
+			}
+			category := map[string]string{"init_failure": "initialization_failed", "invalid_metadata": "invalid_metadata", "timeout": "timeout", "interrupt": "canceled", "sigterm": "canceled", "cleanup_failure": "cleanup_failed", "close_bound": "timeout"}[mode]
+			if category != "" && !strings.Contains(display, category) {
+				t.Fatal("missing fixed classification", display)
+			}
+			store := openCLISession(t, dir, path)
+			if len(store.Pending()) != 0 {
+				t.Fatal("startup produced pending tools")
+			}
+		})
+	}
+}
+
+func TestCLIDeepWikiAuthorizationAndPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, input string
+		single, yes       bool
+		wantCalls         int
+	}{
+		{"single denied", "auto", "", true, false, 0},
+		{"single yes", "auto", "", true, true, 1},
+		{"interactive denied", "auto", "task\nn\n/exit\n", false, false, 0},
+		{"interactive allowed", "auto", "task\ny\n/exit\n", false, false, 1},
+		{"execute authorization", "execute", "task\ny\n/exit\n", false, false, 1},
+		{"plan locked yes", "plan", "", true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			question := "question\n\u202econcealed"
+			raw, _ := json.Marshal(map[string]any{"repoName": []string{"owner/repo", "other/repo"}, "question": question})
+			fake := &cliFakeDeepWiki{}
+			fake.call = func(_ context.Context, name, args string) (mcp.Result, error) {
+				if name != "deepwiki_ask_wiki_question" || args != string(raw) {
+					t.Error("authorization changed outgoing data", name, args)
+				}
+				return mcp.Result{IsError: true, Error: "remote_tool_error", Text: "PRIVATE_REMOTE_RESULT \x1b[2J"}, errors.New("PRIVATE_REMOTE_ERROR")
+			}
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req deepseek.Request
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				found := false
+				for _, def := range req.Tools {
+					found = found || def.Function.Name == "deepwiki_ask_wiki_question"
+				}
+				if found != (tc.mode != "plan") {
+					t.Error("mode tools violated", tc.mode, req.Tools)
+				}
+				if requests.Add(1) == 1 {
+					sendTool(w, "deepwiki_ask_wiki_question", string(raw))
+				} else {
+					result := requestTool(req, "w")
+					if result == nil || (tc.wantCalls == 0 && !strings.Contains(result.Content, "permission denied")) ||
+						(tc.wantCalls == 1 && !strings.Contains(result.Content, "PRIVATE_REMOTE_RESULT")) {
+						t.Error("model missing result", result)
+					}
+					stop(w)
+				}
+			}))
+			defer srv.Close()
+			args := []string{"-workdir", dir, "-deepwiki", "-mode", tc.mode, "-auto-compact=false"}
+			if tc.single {
+				args = append(args, "-prompt", "task")
+			}
+			if tc.yes {
+				args = append(args, "-yes")
+			}
+			var out, errout bytes.Buffer
+			code := runWithDeepWikiFactory(args, strings.NewReader(tc.input), &out, &errout, envFor(srv.URL), nil, func(time.Duration) DeepWikiLifecycle { return fake })
+			wantCode, wantRequests := 0, int32(2)
+			if tc.mode == "plan" {
+				wantCode, wantRequests = 1, 1
+			}
+			if code != wantCode || requests.Load() != wantRequests || fake.calls != tc.wantCalls || fake.initializes != 1 || fake.closes != 1 {
+				t.Fatal(code, requests.Load(), fake, errout.String())
+			}
+			display := out.String() + errout.String()
+			if strings.Contains(display, "PRIVATE_REMOTE") || strings.ContainsRune(display, '\x1b') || strings.ContainsRune(display, '\u202e') {
+				t.Fatal("untrusted output leaked", display)
+			}
+			if !tc.single && !tc.yes && (!strings.Contains(display, `"owner/repo", "other/repo"`) || !strings.Contains(display, `question\u000a\u202econcealed`)) {
+				t.Fatal("missing safe actual outgoing authorization", display)
+			}
+			store := openCLISession(t, dir, "")
+			if len(store.Pending()) != 0 {
+				t.Fatal("pending call leaked")
+			}
+		})
+	}
+}
+
+func TestCLIDeepWikiSafeDisplayAndHelp(t *testing.T) {
+	for _, text := range []string{"\x1b[2J\n\r\t\\\"\u202e\u2028", strings.Repeat("中", 16000), strings.Repeat("\x01", 16000)} {
+		safe := boundedTerminalString(text)
+		if len(safe) > 2064 || !strings.HasPrefix(safe, `"`) || !strings.HasSuffix(safe, `"`) {
+			t.Fatal("display not bounded", len(safe))
+		}
+		for _, r := range safe {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' {
+				t.Fatal("raw control in display", safe)
+			}
+		}
+	}
+	for _, raw := range []string{`{"error":"PRIVATE header session \u001b"}`, `{"isError":true}`, "PRIVATE malformed", strings.Repeat("x", mcp.MaxResultJSONBytes+1)} {
+		if got := deepWikiResultCategory(raw); got != "call_failed" && got != "invalid_result" {
+			t.Fatal("non-fixed classification", got)
+		}
+	}
+	for _, args := range [][]string{{"-h"}, {"-help"}, {"-deepwiki", "-h"}} {
+		var out, errout bytes.Buffer
+		code := runWithDeepWikiFactory(args, strings.NewReader(""), &out, &errout, func(string) string { return "" }, nil, func(time.Duration) DeepWikiLifecycle {
+			t.Fatal("help constructed client")
+			return nil
+		})
+		for _, fragment := range []string{"-deepwiki=false", "-deepwiki-timeout 60s", "<=300s", "Metadata", "plan mode", "ordinary authorization", "DeepSeek", "current flags"} {
+			if code != 0 || !strings.Contains(out.String(), fragment) {
+				t.Fatal("help missing", fragment, code, out.String())
+			}
+		}
+	}
+}
+
+func TestCLIOrdinaryModelErrorsAreSafeAndBounded(t *testing.T) {
+	for _, body := range []string{
+		"untrusted-error\x1b[2J\x1b[H\nforged line\r\t\u202e\u2028",
+		strings.Repeat("\x1b", 16000),
+		strings.Repeat("中", 16000),
+	} {
+		t.Run(fmt.Sprintf("bytes-%d", len(body)), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, body)
+			}))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			code := run(
+				[]string{"-workdir", t.TempDir(), "-prompt", "test"},
+				strings.NewReader(""), &out, &errout, envFor(srv.URL), nil,
+			)
+			// Session diagnostics are separate trusted output, not part of the
+			// bounded model error display.
+			_, display, found := strings.Cut(errout.String(), "Turn stopped: ")
+			if code != 1 || !found || !strings.HasPrefix(display, `"HTTP 503:`) || len(display) > 2100 {
+				t.Fatalf("ordinary error display: code=%d bytes=%d stderr=%q", code, len(display), display)
+			}
+			for _, r := range strings.TrimSuffix(display, "\n") {
+				if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+					t.Fatalf("raw terminal control U+%04X", r)
+				}
+			}
+			if len(body) > 2048 && !strings.Contains(display, "...[truncated]") {
+				t.Fatal("long error was not visibly truncated")
+			}
+		})
+	}
+}
+
+func TestCLIDeepWikiRestoreUsesCurrentFlags(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := session.Open(filepath.Join(dir, "remote.jsonl"), dir, "restored-model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := deepseek.ToolCall{ID: "pending", Type: "function", Function: deepseek.FunctionCall{
+				Name: "deepwiki_ask_wiki_question", Arguments: `{"repoName":"owner/repo","question":"historical question"}`,
+			}}
+			for _, message := range []deepseek.Message{{Role: "system", Content: "historical system"},
+				{Role: "user", Content: "historical task"}, {Role: "assistant", ToolCalls: []deepseek.ToolCall{call}}} {
+				if err := s.Append(message); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := s.Path
+			s.Close()
+			var modelCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				modelCalls.Add(1)
+				t.Error("restore/metadata must not call model")
+				stop(w)
+			}))
+			defer srv.Close()
+			fake, constructors := &cliFakeDeepWiki{}, 0
+			args := []string{"-workdir", dir, "-session", path, "-deepwiki=" + fmt.Sprint(enabled), "-deepwiki-timeout", "7s", "-yes"}
+			var out, errout bytes.Buffer
+			code := runWithDeepWikiFactory(args, strings.NewReader("/help\n/exit\n"), &out, &errout, envFor(srv.URL), nil, func(timeout time.Duration) DeepWikiLifecycle {
+				constructors++
+				if timeout != 7*time.Second {
+					t.Error("current timeout lost", timeout)
+				}
+				return fake
+			})
+			want := 0
+			if enabled {
+				want = 1
+			}
+			if code != 0 || constructors != want || fake.initializes != want || fake.closes != want || fake.calls != 0 || modelCalls.Load() != 0 {
+				t.Fatal("restored historical connection/replayed call", code, fake, errout.String())
+			}
+			restored := openCLISession(t, dir, path)
+			if len(restored.Pending()) != 0 || len(restored.Load()) != 4 || !strings.Contains(restored.Load()[3].Content, "interrupted") {
+				t.Fatal("pending restore not interrupted", restored.Load())
+			}
+			if !strings.Contains(out.String(), "-deepwiki-timeout 60s") {
+				t.Fatal("interactive help missing DeepWiki")
+			}
+		})
+	}
+}
+
+func TestCLIDeepWikiRecoveredPlanApproval(t *testing.T) {
+	for _, action := range []string{"idle yes", "approve denied", "approve yes"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			path := seedAwaitingSession(t, dir)
+			fake := &cliFakeDeepWiki{}
+			var modelCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if modelCalls.Add(1) == 1 {
+					sendTool(w, "deepwiki_read_wiki_structure", `{"repoName":"owner/repo"}`)
+				} else {
+					stop(w)
+				}
+			}))
+			defer srv.Close()
+			args := []string{"-workdir", dir, "-session", path, "-deepwiki", "-auto-compact=false"}
+			input, wantModels, wantCalls := "/exit\n", int32(0), 0
+			switch action {
+			case "idle yes":
+				args = append(args, "-yes")
+			case "approve denied":
+				input, wantModels = "/execute\nn\n/exit\n", 2
+			case "approve yes":
+				args = append(args, "-yes")
+				input, wantModels, wantCalls = "/execute\n/exit\n", 2, 1
+			}
+			var out, errout bytes.Buffer
+			code := runWithDeepWikiFactory(args, strings.NewReader(input), &out, &errout, envFor(srv.URL), nil, func(time.Duration) DeepWikiLifecycle { return fake })
+			if code != 0 || modelCalls.Load() != wantModels || fake.calls != wantCalls || fake.initializes != 1 || fake.closes != 1 {
+				t.Fatal("restored approval/auth boundary", code, fake, errout.String())
+			}
+			store := openCLISession(t, dir, path)
+			if action == "idle yes" && store.LatestWorkflow().Phase != session.PhaseAwaitingApproval {
+				t.Fatal("-yes approved plan")
+			}
+		})
+	}
+}
+
+func TestCLIDeepWikiCallCancelAndFreshCleanup(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			signals := make(chan os.Signal, 1)
+			fake := &cliFakeDeepWiki{}
+			var callContext context.Context
+			fake.call = func(ctx context.Context, _, _ string) (mcp.Result, error) {
+				callContext = ctx
+				signals <- sig
+				<-ctx.Done()
+				return mcp.Result{}, fmt.Errorf("PRIVATE call/session error: %w", ctx.Err())
+			}
+			fake.close = func(ctx context.Context) error {
+				if ctx.Err() != nil || callContext == nil || callContext.Err() == nil {
+					t.Error("cleanup not fresh after canceled call")
+				}
+				return nil
+			}
+			var modelCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if modelCalls.Add(1) != 1 {
+					t.Error("canceled remote call retried model")
+				}
+				sendTool(w, "deepwiki_read_wiki_contents", `{"repoName":"owner/repo"}`)
+			}))
+			defer srv.Close()
+			var out, errout bytes.Buffer
+			code := runWithDeepWikiFactory([]string{"-workdir", dir, "-deepwiki", "-prompt", "task", "-yes"},
+				strings.NewReader(""), &out, &errout, envFor(srv.URL), signals, func(time.Duration) DeepWikiLifecycle { return fake })
+			if code != 1 || fake.calls != 1 || fake.closes != 1 || modelCalls.Load() != 1 || strings.Contains(out.String()+errout.String(), "PRIVATE") {
+				t.Fatal("cancel replay/leak", code, fake, errout.String())
+			}
+			store := openCLISession(t, dir, "")
+			if len(store.Pending()) != 0 {
+				t.Fatal("canceled call left pending")
+			}
+		})
+	}
+}
+
+func TestCLIDeepWikiNilFactoryStops(t *testing.T) {
+	dir := t.TempDir()
+	var out, errout bytes.Buffer
+	code := runWithDeepWikiFactory([]string{"-workdir", dir, "-deepwiki"}, strings.NewReader("/exit\n"), &out, &errout,
+		envFor("http://127.0.0.1:1"), nil, func(time.Duration) DeepWikiLifecycle { return nil })
+	if code != 1 || !strings.Contains(errout.String(), "initialization_failed") {
+		t.Fatal(code, errout.String())
+	}
+	openCLISession(t, dir, "")
+}
 
 func TestCLIActualSessionProtection(t *testing.T) {
 	for _, location := range []string{"explicit", "default hardlink"} {

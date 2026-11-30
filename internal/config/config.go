@@ -18,6 +18,8 @@ type Config struct {
 	Mode                                     string
 	APIKey                                   string `json:"-"`
 	Yes                                      bool
+	DeepWiki                                 bool
+	DeepWikiTimeout                          time.Duration
 	MaxSteps                                 int
 	AutoCompact                              bool
 	CompactTrigger, CompactTarget            int
@@ -48,6 +50,8 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	f.IntVar(&c.CompactTarget, "compact-target", 524288, "compaction target bytes (messages JSON plus tools JSON)")
 	f.DurationVar(&c.RequestTimeout, "request-timeout", 120*time.Second, "request timeout")
 	f.DurationVar(&c.BashTimeout, "bash-timeout", 60*time.Second, "bash timeout")
+	f.BoolVar(&c.DeepWiki, "deepwiki", false, "enable fixed public DeepWiki metadata discovery and authorized tools")
+	f.DurationVar(&c.DeepWikiTimeout, "deepwiki-timeout", 60*time.Second, "DeepWiki timeout (>0, <=300s)")
 	if err := f.Parse(args); err != nil {
 		return c, err
 	}
@@ -61,6 +65,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	if c.MaxSteps <= 0 || c.RequestTimeout <= 0 || c.BashTimeout <= 0 || c.BashTimeout > 300*time.Second {
 		return c, errors.New("invalid limits or timeout (bash maximum 300s)")
+	}
+	if c.DeepWikiTimeout <= 0 || c.DeepWikiTimeout > 300*time.Second {
+		return c, errors.New("DeepWiki timeout must be >0 and <=300s")
 	}
 	if c.CompactTarget <= 0 || c.CompactTarget >= c.CompactTrigger || c.CompactTrigger >= 1048576 {
 		return c, errors.New("compaction budgets require 0 < target < trigger < 1048576 bytes")

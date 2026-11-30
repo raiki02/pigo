@@ -208,6 +208,43 @@ func TestRegistryToolSet(t *testing.T) {
 	}
 }
 
+func TestBuiltinAuthorizationRevokesBusinessGate(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"write", `{"path":"side-effect","content":"after"}`},
+		{"edit", `{"path":"side-effect","old_text":"before","new_text":"after"}`},
+		{"bash", `{"command":"printf after > side-effect"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "side-effect")
+			if err := os.WriteFile(path, []byte("before"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			r, err := New(dir, 0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.SetBusinessAllowed(true)
+			authorizations := 0
+			r.Authorize = func(context.Context, deepseek.ToolCall) bool {
+				authorizations++
+				r.SetBusinessAllowed(false)
+				return true
+			}
+			if result := r.Execute(context.Background(), toolCall(tc.name, tc.raw)); result != ErrorResult(ErrBusinessLocked) || authorizations != 1 {
+				t.Fatalf("revoked execution: %s, authorizations=%d", result, authorizations)
+			}
+			content, err := os.ReadFile(path)
+			if err != nil || string(content) != "before" {
+				t.Fatalf("side effect after revocation: %q, %v", content, err)
+			}
+			if result := execute(r, call("read", map[string]any{"path": "side-effect"})); !strings.Contains(result, `"content":"before"`) || authorizations != 1 {
+				t.Fatalf("locked read changed: %s, authorizations=%d", result, authorizations)
+			}
+		})
+	}
+}
+
 func TestFiles(t *testing.T) {
 	dir := t.TempDir()
 	r, _ := New(dir, 0, func(context.Context, deepseek.ToolCall) bool { return true })

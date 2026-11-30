@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,11 +13,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode"
 
 	"pigo/internal/agent"
 	"pigo/internal/config"
 	"pigo/internal/deepseek"
+	"pigo/internal/mcp"
 	"pigo/internal/session"
 	"pigo/internal/tools"
 )
@@ -124,11 +127,26 @@ func (s *signalState) handle(sig os.Signal) {
 }
 
 func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string) string, signals <-chan os.Signal) int {
+	return runWithDeepWikiFactory(args, in, out, errout, getenv, signals, func(timeout time.Duration) DeepWikiLifecycle {
+		return mcp.NewDeepWiki(timeout)
+	})
+}
+
+// The CLI uses only the fixed DeepWiki lifecycle. Injection is package-private;
+// production has no endpoint/transport option and disabled runs never construct it.
+type DeepWikiLifecycle interface {
+	tools.DeepWikiClient
+	Initialize(context.Context) error
+	Close(context.Context) error
+}
+
+func runWithDeepWikiFactory(args []string, in io.Reader, out, errout io.Writer, getenv func(string) string, signals <-chan os.Signal, factory func(time.Duration) DeepWikiLifecycle) int {
 	c, err := config.Parse(args, getenv)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME -base-url URL -yes -max-steps N -request-timeout 120s -bash-timeout 60s")
 		fmt.Fprintln(out, workflowHelp)
 		fmt.Fprintln(out, compactionHelp)
+		fmt.Fprintln(out, deepWikiHelp)
 		return 0
 	}
 	if err != nil {
@@ -164,6 +182,7 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 		}
 	}()
 	var input *inputReader
+	var registry *tools.Registry
 	auth := func(ctx context.Context, call deepseek.ToolCall) bool {
 		if c.Yes {
 			return true
@@ -171,11 +190,15 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 		if c.Prompt != "" {
 			return false
 		}
-		fmt.Fprintf(errout, "\nAllow %s %s? [y/N] ", call.Function.Name, call.Function.Arguments)
+		if _, remote := registry.RemoteTool(call.Function.Name); remote {
+			fmt.Fprintf(errout, "\nAllow %s sending to DeepWiki: %s? [y/N] ", call.Function.Name, deepWikiArgumentsDisplay(call.Function.Arguments))
+		} else {
+			fmt.Fprintf(errout, "\nAllow %s %s? [y/N] ", call.Function.Name, call.Function.Arguments)
+		}
 		answer, err := input.next(ctx)
 		return err == nil && (strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes"))
 	}
-	registry, err := tools.New(c.Workdir, c.BashTimeout, auth)
+	registry, err = tools.New(c.Workdir, c.BashTimeout, auth)
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
@@ -188,6 +211,37 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
+	}
+	if c.DeepWiki {
+		fmt.Fprintln(errout, "DeepWiki enabled: initializing public metadata only (no project/source/repository/question sent); plan mode discovers metadata but exposes no remote tools.")
+		remote := factory(c.DeepWikiTimeout)
+		if remote == nil {
+			fmt.Fprintln(errout, "DeepWiki initialization stopped: initialization_failed")
+			return 1
+		}
+		// Register cleanup before Initialize: failed discovery may own a session.
+		// A canceled root must not prevent bounded, non-replaying DELETE cleanup.
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := remote.Close(closeCtx); err != nil {
+				fmt.Fprintln(errout, "DeepWiki cleanup warning:", deepWikiFailureCategory(err, "cleanup_failed"))
+			}
+		}()
+		initCtx, cancel := context.WithTimeout(root, c.DeepWikiTimeout)
+		err := remote.Initialize(initCtx)
+		cancel()
+		if err == nil {
+			err = root.Err()
+		}
+		if err != nil {
+			fmt.Fprintln(errout, "DeepWiki initialization stopped:", deepWikiFailureCategory(err, "initialization_failed"))
+			return 1
+		}
+		if err := registry.SetDeepWiki(remote); err != nil {
+			fmt.Fprintln(errout, "DeepWiki initialization stopped: invalid_metadata")
+			return 1
+		}
 	}
 	model := c.Model
 	if c.Session != "" {
@@ -226,6 +280,14 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 		}
 	}
 	a.ToolEvent = func(call deepseek.ToolCall, result string) {
+		if _, remote := registry.RemoteTool(call.Function.Name); remote {
+			if result == "" {
+				fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
+			} else if category := deepWikiResultCategory(result); category != "" {
+				fmt.Fprintf(errout, "[tool %s result] %s\n", call.Function.Name, category)
+			}
+			return
+		}
 		if result == "" {
 			fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
 		} else if strings.Contains(result, `"error"`) {
@@ -265,7 +327,7 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 				// A wrapped summary/model error may contain historical data.
 				fmt.Fprintln(errout, "Turn stopped:", compactionStopReason(err))
 			} else {
-				fmt.Fprintln(errout, "Turn stopped:", err)
+				fmt.Fprintln(errout, "Turn stopped:", boundedTerminalString(err.Error()))
 			}
 		}
 		if noticeErr := pauseNotice(); noticeErr != nil {
@@ -348,6 +410,7 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 			fmt.Fprintln(out, "Enter a coding task. /exit quits; /help shows help. write/edit/bash require approval unless -yes. Bash is not a sandbox.")
 			fmt.Fprintln(out, workflowHelp)
 			fmt.Fprintln(out, compactionHelp)
+			fmt.Fprintln(out, deepWikiHelp)
 			continue
 		case "/compact":
 			ctx, end := state.begin(root)
@@ -377,6 +440,102 @@ func run(args []string, in io.Reader, out, errout io.Writer, getenv func(string)
 			return 0
 		}
 	}
+}
+
+const deepWikiHelp = `-deepwiki=false (default): no DeepWiki client or network. -deepwiki enables fixed public DeepWiki MCP metadata discovery at startup.
+-deepwiki-timeout 60s: independent initialization/request timeout, >0 and <=300s; exit cleanup is bounded to 3s.
+Metadata discovery sends no project source, repository or question; even plan mode discovers metadata but exposes no remote tools.
+In auto/execute every tools/call requires ordinary authorization showing repoName/question sent to DeepWiki; -prompt without -yes denies calls.
+-yes skips ordinary authorization only, never plan/await locks or plan approval. Remote results/history are persisted in the session and sent to DeepSeek (including summaries).
+Connection settings come only from current flags, not restored history. Cancellation may leave remote execution uncertain; calls are never replayed or retried.`
+
+func deepWikiFailureCategory(err error, fallback string) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return fallback
+	}
+}
+
+// Decode only expected fields; never show raw arguments, controls or metadata.
+func deepWikiArgumentsDisplay(raw string) string {
+	var fields struct {
+		RepoName json.RawMessage `json:"repoName"`
+		Question *string         `json:"question"`
+	}
+	if len(raw) > 32<<10 || json.Unmarshal([]byte(raw), &fields) != nil {
+		return "invalid_arguments"
+	}
+	var repo string
+	var repos []string
+	display := "repoName="
+	if json.Unmarshal(fields.RepoName, &repo) == nil {
+		display += boundedTerminalString(repo)
+	} else if json.Unmarshal(fields.RepoName, &repos) == nil && len(repos) <= 10 {
+		var safe []string
+		for _, repo := range repos {
+			safe = append(safe, boundedTerminalString(repo))
+		}
+		display += "[" + strings.Join(safe, ", ") + "]"
+	} else {
+		return "invalid_arguments"
+	}
+	if fields.Question != nil {
+		display += " question=" + boundedTerminalString(*fields.Question)
+	}
+	return display
+}
+
+// Bound escaped output, not input bytes; escape LF too to prevent prompt spoofing.
+func boundedTerminalString(text string) string {
+	var safe strings.Builder
+	safe.WriteByte('"')
+	for _, r := range text {
+		part := string(r)
+		switch {
+		case r == '\\' || r == '"':
+			part = "\\" + part
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029':
+			part = fmt.Sprintf(`\u%04x`, r)
+		}
+		if safe.Len()+len(part) > 2048 {
+			safe.WriteString("...[truncated]")
+			break
+		}
+		safe.WriteString(part)
+	}
+	safe.WriteByte('"')
+	return safe.String()
+}
+
+func deepWikiResultCategory(raw string) string {
+	var result struct {
+		IsError bool   `json:"isError"`
+		Error   string `json:"error"`
+	}
+	if len(raw) > mcp.MaxResultJSONBytes || json.Unmarshal([]byte(raw), &result) != nil {
+		return "invalid_result"
+	}
+	switch result.Error {
+	case "invalid_call", "call_failed", "invalid_result", "unsupported_content", "remote_tool_error":
+		return result.Error
+	case "permission denied":
+		return "permission_denied"
+	case "business execution is locked":
+		return "business_locked"
+	case "context canceled":
+		return "canceled"
+	case "context deadline exceeded":
+		return "timeout"
+	case "":
+		if !result.IsError {
+			return ""
+		}
+	}
+	return "call_failed"
 }
 
 var errInvalidPlan = errors.New("fatal invalid plan; exiting")

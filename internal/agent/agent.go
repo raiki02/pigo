@@ -206,7 +206,9 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 		w.TaskID = old.TaskID + 1
 	}
 	w.Phase = startPhase(w.Mode)
-	defs := workflowDefinitions(w)
+	// One independent snapshot for this task: budget, control, Stream and
+	// response validation all reuse it throughout the loop.
+	defs := a.workflowDefinitions(w)
 	prepared, err := a.prepareContext(ctx, &m, defs, requestExtras{control: workflowControl(w, defs)})
 	if err != nil {
 		return err

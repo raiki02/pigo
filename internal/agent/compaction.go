@@ -178,7 +178,7 @@ func (a *Agent) Compact(ctx context.Context) error {
 	var defs []deepseek.ToolDefinition
 	var extras requestExtras
 	if w := a.Store.LatestWorkflow(); w != nil {
-		defs = workflowDefinitions(*w)
+		defs = a.workflowDefinitions(*w)
 		extras.control = workflowControl(*w, defs)
 		if !workflowTerminal(w.Phase) {
 			var err error

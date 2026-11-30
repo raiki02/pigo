@@ -9,11 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"pigo/internal/deepseek"
+	"pigo/internal/mcp"
 )
 
 const MaxFile = 1 << 20
@@ -22,6 +25,26 @@ const MaxOutput = 64 << 10
 var ErrBusinessLocked = errors.New("business execution is locked")
 
 type Authorize func(context.Context, deepseek.ToolCall) bool
+
+// DeepWikiClient is the fixed DeepWiki contract, not a provider extension point.
+// Initialized and Definitions expose a completed discovery snapshot; Validate
+// must be purely local. *mcp.Client implements this interface.
+type DeepWikiClient interface {
+	Initialized() bool
+	Definitions() []deepseek.ToolDefinition
+	Validate(name, arguments string) error
+	Call(context.Context, string, string) (mcp.Result, error)
+}
+
+var _ DeepWikiClient = (*mcp.Client)(nil)
+
+// RemoteToolInfo is trusted local identity metadata, not remote service metadata.
+// Result text is untrusted model data; CLI consumers must not print it raw.
+type RemoteToolInfo struct {
+	Source     string
+	RemoteName string
+}
+
 type Registry struct {
 	Workdir         string
 	BashTimeout     time.Duration
@@ -29,6 +52,10 @@ type Registry struct {
 	sessionPath     string
 	sessionInfo     os.FileInfo
 	businessAllowed bool
+	deepWiki        DeepWikiClient
+	remoteDefs      []deepseek.ToolDefinition
+	remoteTools     map[string]RemoteToolInfo
+	remoteVersion   uint64
 }
 type args struct {
 	Path    *string `json:"path,omitempty"`
@@ -71,7 +98,79 @@ func (r *Registry) SetBusinessAllowed(allowed bool) {
 	r.businessAllowed = allowed
 }
 
+// SetDeepWiki registers only a ready, complete fixed-tool snapshot without any
+// network operations. Nil disables DeepWiki. Failed registration leaves no
+// remote tools, including when replacing an existing client. Like execution and
+// gate changes, registration must be serialized by the caller.
+func (r *Registry) SetDeepWiki(client DeepWikiClient) error {
+	r.deepWiki, r.remoteDefs, r.remoteTools = nil, nil, nil
+	r.remoteVersion++
+	if client == nil {
+		return nil
+	}
+	// An interface containing a nil client pointer is not itself nil.
+	v := reflect.ValueOf(client)
+	if v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	if !client.Initialized() {
+		return errors.New("DeepWiki: client is not ready")
+	}
+	defs := client.Definitions()
+	if len(defs) != 3 {
+		return errors.New("DeepWiki: incomplete tool snapshot")
+	}
+	names := map[string]string{
+		"deepwiki_read_wiki_structure": "read_wiki_structure",
+		"deepwiki_read_wiki_contents":  "read_wiki_contents",
+		"deepwiki_ask_wiki_question":   "ask_wiki_question",
+	}
+	identities := make(map[string]RemoteToolInfo, len(names))
+	snapshot := make([]deepseek.ToolDefinition, len(defs))
+	for i, def := range defs {
+		name := def.Function.Name
+		remote, known := names[name]
+		if _, duplicate := identities[name]; !known || duplicate ||
+			def.Type != "function" || !json.Valid(def.Function.Parameters) {
+			return errors.New("DeepWiki: invalid tool snapshot")
+		}
+		identities[name] = RemoteToolInfo{Source: "DeepWiki", RemoteName: remote}
+		snapshot[i] = def
+		snapshot[i].Function.Parameters = append(json.RawMessage(nil), def.Function.Parameters...)
+	}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil || len(encoded) > 64<<10 || !client.Initialized() {
+		return errors.New("DeepWiki: invalid or unavailable tool snapshot")
+	}
+	sort.Slice(snapshot, func(i, j int) bool {
+		return snapshot[i].Function.Name < snapshot[j].Function.Name
+	})
+	r.deepWiki, r.remoteDefs, r.remoteTools = client, snapshot, identities
+	return nil
+}
+
+// RemoteTool recognizes only exact names in this Registry's registered snapshot.
+// No prefix, tool description or readOnlyHint can establish remote identity.
+func (r *Registry) RemoteTool(name string) (RemoteToolInfo, bool) {
+	info, ok := r.remoteTools[name]
+	return info, ok
+}
+
+// Definitions returns builtins followed by the frozen DeepWiki snapshot, with
+// independent parameter storage on every call. Global Definitions stays builtin-only.
+func (r *Registry) Definitions() []deepseek.ToolDefinition {
+	defs := Definitions()
+	for _, def := range r.remoteDefs {
+		def.Function.Parameters = append(json.RawMessage(nil), def.Function.Parameters...)
+		defs = append(defs, def)
+	}
+	return defs
+}
+
 func (r *Registry) checkBusinessAllowed(name string) error {
+	if _, remote := r.RemoteTool(name); remote && !r.businessAllowed {
+		return ErrBusinessLocked
+	}
 	switch name {
 	case "write", "edit", "bash":
 		if !r.businessAllowed {
@@ -174,6 +273,13 @@ func parse(name, raw string) (args, error) {
 	return a, nil
 }
 func (r *Registry) Validate(c deepseek.ToolCall) error {
+	if _, remote := r.RemoteTool(c.Function.Name); remote {
+		if err := r.deepWiki.Validate(c.Function.Name, c.Function.Arguments); err != nil {
+			// Do not copy client errors/arguments into model or terminal output.
+			return errors.New("DeepWiki: invalid or unavailable tool arguments")
+		}
+		return r.checkBusinessAllowed(c.Function.Name)
+	}
 	if _, err := parse(c.Function.Name, c.Function.Arguments); err != nil {
 		return err
 	}
@@ -184,6 +290,9 @@ func ErrorResult(err error) string {
 	return string(b)
 }
 func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
+	if _, remote := r.RemoteTool(c.Function.Name); remote {
+		return r.executeDeepWiki(ctx, c)
+	}
 	a, err := parse(c.Function.Name, c.Function.Arguments)
 	if err != nil {
 		return ErrorResult(err)
@@ -217,6 +326,43 @@ func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
 	b, err := json.Marshal(result)
 	if err != nil {
 		return ErrorResult(err)
+	}
+	return string(b)
+}
+
+func (r *Registry) executeDeepWiki(ctx context.Context, c deepseek.ToolCall) string {
+	version := r.remoteVersion
+	if err := r.Validate(c); err != nil {
+		return ErrorResult(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return ErrorResult(err)
+	}
+	if r.Authorize == nil || !r.Authorize(ctx, c) {
+		return ErrorResult(errors.New("permission denied"))
+	}
+	if err := ctx.Err(); err != nil {
+		return ErrorResult(err)
+	}
+	if err := r.checkBusinessAllowed(c.Function.Name); err != nil {
+		return ErrorResult(err)
+	}
+	// Approval must not migrate to a replacement registration.
+	if version != r.remoteVersion {
+		return ErrorResult(errors.New("DeepWiki: registration changed during authorization"))
+	}
+	result, err := r.deepWiki.Call(ctx, c.Function.Name, c.Function.Arguments)
+	if err != nil && !result.IsError {
+		result = mcp.Result{IsError: true, Error: "call_failed"}
+	}
+	// Only an actual remote tool error has model-visible untrusted error text.
+	// HTTP/RPC/validation errors carry a local classification, never err.Error().
+	if result.IsError && result.Error != "remote_tool_error" {
+		result.Text, result.Truncated = "", false
+	}
+	b, marshalErr := json.Marshal(result)
+	if marshalErr != nil {
+		b, _ = json.Marshal(mcp.Result{IsError: true, Error: "invalid_result"})
 	}
 	return string(b)
 }

@@ -8,7 +8,6 @@ import (
 
 	"pigo/internal/deepseek"
 	"pigo/internal/session"
-	"pigo/internal/tools"
 )
 
 // TurnPhase describes the actual stopped turn, not the task's mode snapshot.
@@ -171,15 +170,24 @@ func (a *Agent) ExecutePlan(ctx context.Context) error {
 		return err
 	}
 	a.Tools.SetBusinessAllowed(true)
-	return a.runWorkflow(ctx, *w, workflowDefinitions(*w), nil)
+	// Freeze once per explicit execution attempt, including context preparation.
+	defs := a.workflowDefinitions(*w)
+	return a.runWorkflow(ctx, *w, defs, nil)
 }
 
-func workflowDefinitions(w session.Workflow) []deepseek.ToolDefinition {
-	defs := tools.Definitions()
+func (a *Agent) workflowDefinitions(w session.Workflow) []deepseek.ToolDefinition {
+	var defs []deepseek.ToolDefinition
 	switch w.Phase {
 	case session.PhasePlanning:
-		defs = defs[:1]
+		// Only the local read tool is allowed. Remote read-only metadata does
+		// not grant permission, and builtin ordering is not a policy boundary.
+		for _, def := range a.Tools.Definitions() {
+			if def.Function.Name == "read" {
+				defs = append(defs, def)
+			}
+		}
 	case session.PhaseAutoActive, session.PhaseExecuting, session.PhaseDirectExecuting:
+		defs = a.Tools.Definitions()
 	default:
 		// No ordinary model tools while ready, awaiting approval or terminal.
 		return nil

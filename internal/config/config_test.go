@@ -9,6 +9,51 @@ import (
 	"time"
 )
 
+func TestDeepWikiConfig(t *testing.T) {
+	dir := t.TempDir()
+	env := func(k string) string {
+		switch k {
+		case "DEEPSEEK_API_KEY":
+			return "fixture"
+		case "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL":
+			return ""
+		default:
+			t.Fatalf("unexpected environment lookup: %s", k)
+			return ""
+		}
+	}
+	parse := func(flags ...string) (Config, error) {
+		return Parse(append([]string{"-workdir", dir}, flags...), env)
+	}
+	c, err := parse()
+	if err != nil || c.DeepWiki || c.DeepWikiTimeout != 60*time.Second {
+		t.Fatal("defaults", c.DeepWiki, c.DeepWikiTimeout, err)
+	}
+	for _, timeout := range []string{"1ns", "60s", "300s"} {
+		c, err := parse("-deepwiki", "-deepwiki-timeout", timeout)
+		want, _ := time.ParseDuration(timeout)
+		if err != nil || !c.DeepWiki || c.DeepWikiTimeout != want {
+			t.Fatal(timeout, err)
+		}
+	}
+	for _, enabled := range []string{"true", "false"} {
+		for _, timeout := range []string{"0", "-1ns", "300.000000001s", "1h", "bad"} {
+			if _, err := parse("-deepwiki="+enabled, "-deepwiki-timeout", timeout); err == nil {
+				t.Fatal("accepted invalid timeout", enabled, timeout)
+			}
+		}
+	}
+	for _, flags := range [][]string{{"-deepwiki=bad"}, {"-deepwiki-timeout"}, {"-deepwiki-endpoint", "https://example.com"}, {"-deepwiki-api-key", "fixture"}} {
+		if _, err := parse(flags...); err == nil {
+			t.Fatal("accepted flags", flags)
+		}
+	}
+	c, err = parse("-deepwiki=false")
+	if err != nil || c.DeepWiki {
+		t.Fatal("explicit disable", err)
+	}
+}
+
 func TestParse(t *testing.T) {
 	dir := t.TempDir()
 	env := func(k string) string {
