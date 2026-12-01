@@ -143,7 +143,8 @@ type MCPLifecycle interface {
 func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, getenv func(string) string, signals <-chan os.Signal, factory func(config.MCPServer) MCPLifecycle) int {
 	c, err := config.Parse(args, getenv)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME -base-url URL -yes -max-steps N -request-timeout 120s -bash-timeout 60s")
+		fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME -thinking enabled|disabled -show-thinking=true -base-url URL -yes -max-steps N -request-timeout 120s -bash-timeout 60s")
+		fmt.Fprintln(out, "-thinking defaults to DEEPSEEK_THINKING or enabled; -show-thinking=false hides stderr reasoning only, not persistence or API forwarding. Summary requests use thinking disabled.")
 		fmt.Fprintln(out, workflowHelp)
 		fmt.Fprintln(out, compactionHelp)
 		fmt.Fprintln(out, navigationHelp)
@@ -270,7 +271,11 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		if err != nil {
 			return nil, err
 		}
+		a.Thinking = c.Thinking
 		a.Text = func(s string) { fmt.Fprint(out, terminalPlanText(s)) }
+		if c.ShowThinking && c.Thinking == "enabled" {
+			a.Reasoning, a.ReasoningEnd = thinkingCallbacks(errout)
+		}
 		a.CompactionEvent = func(event agent.CompactionEvent) {
 			compactionStarted = true
 			if event.State == "failure" {
@@ -353,7 +358,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		}
 		fmt.Fprintln(out)
 		if err != nil {
-			if errors.Is(err, agent.ErrHook) || errors.Is(err, agent.ErrSessionPersistence) || errors.Is(err, errInvalidPlan) {
+			if errors.Is(err, agent.ErrHook) || errors.Is(err, agent.ErrSessionPersistence) || errors.Is(err, errInvalidPlan) || errors.Is(err, deepseek.ErrMissingReasoning) {
 				fmt.Fprintln(errout, "Turn stopped:", turnStopReason(err))
 			} else if compactionFailed {
 				// A wrapped summary/model error may contain historical data.
@@ -676,6 +681,26 @@ func displayAwaitingPlan(a *agent.Agent, out io.Writer) error {
 	return nil
 }
 
+// Agent owns request boundaries; these synchronous callbacks only format blocks.
+func thinkingCallbacks(out io.Writer) (func(string), func()) {
+	active := false
+	return func(s string) {
+			if s == "" {
+				return
+			}
+			if !active {
+				fmt.Fprintln(out, "[thinking]")
+				active = true
+			}
+			fmt.Fprint(out, terminalPlanText(s))
+		}, func() {
+			if active {
+				fmt.Fprintln(out, "\n[/thinking]")
+				active = false
+			}
+		}
+}
+
 func terminalPlanText(text string) string {
 	var safe strings.Builder
 	for _, r := range text {
@@ -710,6 +735,8 @@ func turnStopReason(err error) string {
 		return errInvalidPlan.Error()
 	case errors.Is(err, agent.ErrHook):
 		return "turn stopped hook failed"
+	case errors.Is(err, deepseek.ErrMissingReasoning):
+		return "historical assistant reasoning is missing; start a new session or use -thinking disabled"
 	default:
 		return err.Error()
 	}

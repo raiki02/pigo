@@ -26,7 +26,7 @@ var ErrSessionPersistence = errors.New("session persistence failed")
 var ErrContextLimit = errors.New("effective message context exceeds 1 MiB; compact or start a new session")
 
 type Model interface {
-	Stream(context.Context, []deepseek.Message, []deepseek.ToolDefinition, func(string)) (deepseek.Response, error)
+	Stream(context.Context, []deepseek.Message, []deepseek.ToolDefinition, deepseek.StreamOptions) (deepseek.Response, error)
 }
 type Log interface {
 	Load() []deepseek.Message
@@ -43,7 +43,10 @@ type Agent struct {
 	Tools           *tools.Registry
 	Store           Log
 	MaxSteps        int
+	Thinking        string // enabled by default; disabled only when explicitly configured
 	Text            func(string)
+	Reasoning       func(string)
+	ReasoningEnd    func() // closes a displayed reasoning block, not the model request
 	ToolEvent       func(deepseek.ToolCall, string)
 	Compaction      CompactionOptions
 	CompactionEvent func(CompactionEvent)
@@ -81,7 +84,7 @@ func NewWithMode(model Model, registry *tools.Registry, store *session.Store, ma
 	if maxSteps <= 0 {
 		maxSteps = 20
 	}
-	a := &Agent{Model: model, Tools: registry, Store: store, MaxSteps: maxSteps, Compaction: compaction, mode: mode}
+	a := &Agent{Model: model, Tools: registry, Store: store, MaxSteps: maxSteps, Thinking: "enabled", Compaction: compaction, mode: mode}
 	if len(store.Load()) == 0 {
 		content, err := initialContext(registry.Workdir)
 		if err != nil {
@@ -264,7 +267,7 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 			}
 		}
 		prepared = nil
-		response, err := a.Model.Stream(ctx, messages, defs, a.Text)
+		response, err := a.streamRequest(ctx, messages, defs)
 		if canceled := ctx.Err(); canceled != nil {
 			return canceled
 		}
@@ -372,4 +375,45 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 		}
 	}
 	return fmt.Errorf("maximum model requests reached (%d)", steps)
+}
+
+// streamRequest owns display state at the synchronous ordinary request boundary.
+// Model callbacks run synchronously; no state or deferred cleanup accumulates
+// across workflow iterations. Summary requests deliberately bypass this method.
+func (a *Agent) streamRequest(ctx context.Context, messages []deepseek.Message, defs []deepseek.ToolDefinition) (deepseek.Response, error) {
+	thinking := a.Thinking
+	if thinking == "" {
+		thinking = "enabled"
+	}
+	reasoning, reasoningEnd, text := a.Reasoning, a.ReasoningEnd, a.Text
+	active := false
+	closeReasoning := func() {
+		if active {
+			active = false
+			if reasoningEnd != nil {
+				reasoningEnd()
+			}
+		}
+	}
+	options := deepseek.StreamOptions{Thinking: thinking}
+	if thinking != "disabled" && reasoning != nil {
+		options.Reasoning = func(s string) {
+			if s != "" {
+				active = true
+				reasoning(s)
+			}
+		}
+	}
+	// Even without a text consumer, content ends a displayed reasoning block.
+	options.Text = func(s string) {
+		if s != "" {
+			closeReasoning()
+			if text != nil {
+				text(s)
+			}
+		}
+	}
+	response, err := a.Model.Stream(ctx, messages, defs, options)
+	closeReasoning() // Also closes tool-only, error, timeout and canceled streams.
+	return response, err
 }

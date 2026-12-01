@@ -575,6 +575,13 @@ func (s *Store) load(root string) error {
 func validate(messages []deepseek.Message) ([]deepseek.ToolCall, error) {
 	var pending []deepseek.ToolCall
 	for i, m := range messages {
+		// Validate before the pending-result branch, which skips role dispatch.
+		if m.Role != "assistant" && m.ReasoningContent != "" {
+			return nil, errors.New("reasoning content is only allowed on assistant messages")
+		}
+		if !utf8.ValidString(m.ReasoningContent) || strings.ContainsRune(m.ReasoningContent, 0) {
+			return nil, errors.New("reasoning content must be UTF-8 without NUL")
+		}
 		if len(pending) > 0 {
 			if m.Role != "tool" || len(m.ToolCalls) > 0 || m.ToolCallID != pending[0].ID {
 				return nil, errors.New("unpaired or out-of-order tool result")

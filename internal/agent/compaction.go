@@ -513,7 +513,7 @@ func (a *Agent) summarize(ctx context.Context, history []deepseek.Message, start
 			return "", err
 		}
 		*requests++
-		response, err := a.Model.Stream(ctx, messages, nil, nil)
+		response, err := a.Model.Stream(ctx, messages, nil, deepseek.StreamOptions{Thinking: "disabled"})
 		if canceled := ctx.Err(); canceled != nil {
 			return "", canceled
 		}

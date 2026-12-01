@@ -47,6 +47,43 @@ export DEEPSEEK_API_KEY='你的 API Key'
 
 单次模式未指定 `-yes` 时，写入、编辑和 shell 执行会被拒绝，并将拒绝结果返回模型。`-yes` 跳过有副作用工具的确认，只应在可信或隔离环境使用。运行失败或取消返回非零退出码。
 
+### 思考模式与输出
+
+普通任务请求默认开启 thinking（`enabled`），并默认展示模型返回的思考片段（`-show-thinking=true`）。`-thinking` 仅接受 `enabled` 或 `disabled`；未指定 flag 时读取 `DEEPSEEK_THINKING`，环境变量未设置或为空时使用 `enabled`，非法值在配置解析时拒绝。显式 flag 优先于环境变量。
+
+```sh
+./pigo -workdir /path/to/project -thinking enabled
+DEEPSEEK_THINKING=disabled ./pigo -workdir /path/to/project
+./pigo -workdir /path/to/project -show-thinking=false
+./pigo -workdir /path/to/project -thinking disabled
+```
+
+`-show-thinking=false` **只隐藏思考片段及标识**，不关闭模型思考，也不影响消息保存和后续回传；`-thinking disabled` 才是请求服务端关闭思考。disabled 模式即使意外收到 reasoning 字段，也仍完整解析和保存，但不展示。模型不保证每次返回思考；未收到片段时不显示空块。
+
+思考片段流式写入 **stderr**，以 `[thinking]` 和 `[/thinking]` 标识；正文继续流式写入 **stdout**。示例（输出为示意，不代表实际模型结果）：
+
+```sh
+./pigo -workdir /path/to/project -prompt '说明测试如何运行' >answer.txt 2>diagnostics.txt
+```
+
+stderr 中的思考部分（此外还有会话路径、状态或错误等诊断）：
+
+```text
+[thinking]
+先查看项目的测试入口，再说明运行方式。
+[/thinking]
+```
+
+stdout 正文：
+
+```text
+可在项目根目录运行 go test ./...。
+```
+
+首个片段开启标识，正文开始前或请求结束时关闭；无正文的工具调用、错误、超时和取消也会收尾。控制字符和反斜杠安全转义，不解释模型返回的 ANSI 序列。思考不是正文、计划、工具参数或审批依据，不能授权执行工具。
+
+思考可能延长首个正文的等待时间、增加生成及历史回传的 token/API 费用，并增大响应和上下文，使自动压缩更频繁。隐藏展示不会降低这些开销。沿用现有 `-request-timeout`（默认每次请求总超时 `120s`，包含思考阶段）、`-compact-trigger` 和 `-compact-target`；预算仍是 JSON 字节而非精确 token 计数。reasoning 计入有效 messages JSON 的 1 MiB 上限及 SSE 单事件 1 MiB、累计响应 4 MiB 限制，不因 thinking 扩大上限。
+
 ### 会话恢复
 
 程序在 stderr 打印会话文件路径，默认保存到真实工作目录的 `.pigo/sessions/*.jsonl`。无需退出程序即可导航：
@@ -71,6 +108,10 @@ ID 是文件名去掉 `.jsonl`，不是列表序号；不支持模糊匹配、�
 ```
 
 恢复时必须指定相同的真实工作目录；使用会话保存的模型和初始项目上下文，`-model` 不覆盖恢复会话的模型。会话带排他锁，不能同时打开写入。末尾残缺记录会被裁剪并提示，中间损坏会报错。未完成工具调用标记为 interrupted，不自动重放。
+
+thinking 和展示开关属于本次进程配置，不写入 session metadata，也没有运行时切换命令。启动 `-session` 恢复、交互 `/new` 和 `/resume` 都沿用当前进程的 `-thinking` / `DEEPSEEK_THINKING` 与 `-show-thinking` 设置；`/new` 将本次启动模型写入新会话 metadata，恢复则仍使用目标会话 metadata 的模型。
+
+新程序可恢复缺少 `reasoning_content` 的旧历史，缺失字段按空值处理，不能补回过去未保存的思考，也不会伪造历史。metadata 仍为 Version=1，但**不支持新增字段的旧程序使用严格 JSON 解析，不能读取含 `reasoning_content` 的会话**。开启 thinking 后，若服务端明确报告历史 reasoning 缺失，程序停止并提示新建会话（`/new` 或不带 `-session` 重新启动），或用 `-thinking disabled` 重新启动；不会删除历史工具调用、自动降级或重试。
 
 `-session FILE` 保留原有路径行为，可以加载默认目录外的会话；交互 `/list` 和 ID 恢复始终限定于默认目录。切换离开外部文件后，可退出并再次用 `-session FILE` 恢复它。导航命令只在空闲交互时处理，工具授权询问中的输入仍按授权答案处理。
 
@@ -132,7 +173,7 @@ a.TurnStoppedHook = func(ctx context.Context, event agent.TurnStoppedEvent) erro
 
 预算是实际 messages JSON 加 tools JSON 的字节总数，**不是 token 精确计数，也不是完整 HTTP 请求大小**。默认触发 768 KiB、目标 512 KiB；有效 messages JSON 单独保留 1 MiB 硬上限。JSON 转义会放大输入，待输入也计入压缩候选预算；使用小上下文模型时应调低阈值。阈值余量不保证预留模型最大输出或未来工具结果。
 
-摘要请求使用当前会话模型，不传工具、不向终端流式输出摘要，每次输入 messages JSON 最多 256 KiB，输出摘要最多 32 KiB；超长历史分块滚动合并，重复压缩使用旧摘要加新增历史。一次压缩最多 32 次摘要请求，独立于普通任务的 `-max-steps`。不可能容纳的候选会跳过，避免无效调用；如果 system、必要输入、摘要或剩余历史无法满足预算，会明确失败。
+摘要请求使用当前会话模型，固定发送 `thinking=disabled`，不继承普通任务的思考设置，不传工具，也不向终端流式输出摘要或思考；每次输入 messages JSON 最多 256 KiB，输出摘要最多 32 KiB。历史 reasoning 作为低权限历史数据参与摘要输入，检查点只保存摘要正文 Content；未压缩尾部仍保留完整 reasoning 和工具配对。超长历史分块滚动合并，重复压缩使用旧摘要加新增历史。一次压缩最多 32 次摘要请求，独立于普通任务的 `-max-steps`。不可能容纳的候选会跳过，避免无效调用；如果 system、必要输入、摘要或剩余历史无法满足预算，会明确失败。
 
 **摘要请求额外消耗 API 费用**，不受 `-yes` 工具授权控制，沿用请求超时并可用 Ctrl+C 取消。stderr 仅报告状态、字节和消息/请求数量，不输出摘要正文。完整流和全部分块成功、检查预算并落盘 Sync 后才使用新检查点；失败或取消保留旧检查点。自动摘要失败时，有效消息仍在硬上限内可继续正常请求，超限则停止；磁盘持久化失败停止交互和后续副作用。没有新的已完成历史时 `/compact` 无操作、不调用模型。
 
@@ -244,6 +285,8 @@ HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每�
 | `-mode` | 默认 `auto`；仅接受 `auto`、`plan`、`execute` |
 | `-session` | 恢复指定 JSONL；不指定则创建新会话 |
 | `-model` | `DEEPSEEK_MODEL`，未设置时为 `deepseek-flash` |
+| `-thinking` | `DEEPSEEK_THINKING`，未设置或为空时为 `enabled`；仅接受 `enabled`、`disabled`，flag 优先 |
+| `-show-thinking` | 默认 `true`；`-show-thinking=false` 仅隐藏 stderr 思考片段及标识，不关闭 thinking 或改变保存/回传 |
 | `-base-url` | `DEEPSEEK_BASE_URL`，未设置时为 `https://api.deepseek.com` |
 | `-yes` | 默认关闭；仅跳过普通工具授权，不能批准方案或绕过计划门禁 |
 | `-max-steps` | 每轮最多 20 次普通任务模型请求，不包含摘要请求 |
@@ -256,7 +299,7 @@ HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每�
 
 API Key 只从 `DEEPSEEK_API_KEY` 读取，不写入会话。普通参数 flag 优先于环境变量；会话恢复的模型以会话元数据为准。使用 `-h` 查看简要帮助。
 
-API 使用 `/chat/completions`、SSE 和 tool calling，显式关闭 thinking。模型名称和字段支持以 DeepSeek 实际服务为准，可用 `-model` 指定账号支持的模型。仅允许 HTTPS；loopback HTTP 用于本地测试，客户端拒绝 HTTP 重定向。
+API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送配置的 thinking（默认 `enabled`），摘要固定 `disabled`。模型名称、thinking 和工具调用等字段支持以 DeepSeek 实际服务端及账号为准，可用 `-model` 指定支持的模型；不根据模型名称自动适配，不支持时明确失败，无自动降级重试。本次不新增 `reasoning_effort` 参数。仅允许 HTTPS；loopback HTTP 用于本地测试，客户端拒绝 HTTP 重定向。
 
 ## 工具与限制
 
@@ -277,6 +320,8 @@ API 使用 `/chat/completions`、SSE 和 tool calling，显式关闭 thinking。
 文件路径检查不保证抵御攻击者并发修改符号链接。脱离进程组的进程也不保证能被清理。模型输出可能错误，完成后应检查 `git diff` 和测试结果。
 
 会话含提示词、源码和命令输出，属于敏感本地数据；默认目录权限 0700、文件权限 0600，并通过 `.gitignore` 排除项目根部的 `.pigo/`。显式指定其他会话位置时需自行避免提交。文件副作用与会话日志不是原子事务，恢复时不重放执行状态不确定的工具。
+
+**隐藏思考不等于不保存或不发送。** 完整通过校验的 assistant 响应中的 `reasoning_content` 仍保存到 JSONL；普通回答和带工具调用的消息都会在后续有效上下文中完整回传 DeepSeek，跨用户轮次及恢复也保留，已压缩历史则通过摘要参与请求。思考可能包含项目敏感信息，历史摘要输入也可能携带这些内容。展示开启时，stderr 重定向（如上述 `2>diagnostics.txt`）或合并 stdout/stderr 的日志收集会保存展示的思考；这些文件需按敏感数据保护，避免提交或分享。
 
 ## 开发与验证
 

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 )
 
 type FunctionCall struct {
@@ -16,10 +18,11 @@ type ToolCall struct {
 	Function FunctionCall `json:"function"`
 }
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role             string     `json:"role"`
+	Content          string     `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
 }
 type FunctionDefinition struct {
 	Name        string          `json:"name"`
@@ -45,10 +48,26 @@ type Response struct {
 	FinishReason string
 }
 
+type StreamOptions struct {
+	Thinking  string // enabled or disabled; callers must specify explicitly.
+	Text      func(string)
+	Reasoning func(string)
+}
+
+func validateReasoning(reasoning string) error {
+	if !utf8.ValidString(reasoning) || strings.ContainsRune(reasoning, 0) {
+		return errors.New("reasoning content must be UTF-8 without NUL")
+	}
+	return nil
+}
+
 // ValidateResponse rejects an entire invalid batch before any side effect.
 func ValidateResponse(r Response, defs []ToolDefinition) error {
 	if r.Message.Role != "assistant" {
 		return errors.New("response is not assistant")
+	}
+	if err := validateReasoning(r.Message.ReasoningContent); err != nil {
+		return err
 	}
 	if r.FinishReason != "stop" && r.FinishReason != "tool_calls" {
 		return fmt.Errorf("abnormal finish reason: %s", r.FinishReason)

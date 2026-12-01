@@ -9,14 +9,43 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"pigo/internal/config"
 )
 
 const MaxEvent = 1 << 20
 const MaxResponse = 4 << 20
+
+// ErrMissingReasoning contains no server text or historical message data.
+var ErrMissingReasoning = errors.New("historical assistant reasoning content is missing")
+
+var missingReasoning = regexp.MustCompile(
+	`\breasoning_content\b(?: field)?(?: (?:is|was))? (?:required|missing|absent|not (?:provided|present|found)|must (?:be (?:provided|present|included|non-empty|nonempty)|not be empty)|cannot be empty)\b` +
+		`|\b(?:missing|required|absent)(?: field:?)? (?:the )?reasoning_content\b` +
+		`|\bmust (?:include|contain|provide|have) (?:the )?reasoning_content\b`)
+
+func isMissingReasoning(body []byte) bool {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(body, &envelope) != nil {
+		return false
+	}
+	var apiError map[string]json.RawMessage
+	if json.Unmarshal(envelope["error"], &apiError) != nil {
+		return false
+	}
+	var message string
+	if json.Unmarshal(apiError["message"], &message) != nil {
+		return false
+	}
+	// Match an explicit missing-field phrase, not an unrelated "required"
+	// elsewhere in the error or a type constraint ("must be a string").
+	message = strings.NewReplacer("`", "", `"`, "", "'", "").Replace(strings.ToLower(message))
+	return missingReasoning.MatchString(strings.Join(strings.Fields(message), " "))
+}
 
 type Client struct {
 	base, key, model string
@@ -36,10 +65,19 @@ func NewClient(base, key, model string, timeout time.Duration) (*Client, error) 
 	return &Client{strings.TrimRight(base, "/"), key, model, timeout, h}, nil
 }
 
-func (c *Client) Stream(ctx context.Context, messages []Message, defs []ToolDefinition, text func(string)) (Response, error) {
+func (c *Client) Stream(ctx context.Context, messages []Message, defs []ToolDefinition, options StreamOptions) (Response, error) {
+	if options.Thinking != "enabled" && options.Thinking != "disabled" {
+		return Response{}, errors.New("thinking must be enabled or disabled")
+	}
+	// encoding/json replaces invalid UTF-8, so validate before marshaling.
+	for _, m := range messages {
+		if err := validateReasoning(m.ReasoningContent); err != nil {
+			return Response{}, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	b, err := json.Marshal(Request{Model: c.model, Messages: messages, Tools: defs, Stream: true, Thinking: Thinking{Type: "disabled"}})
+	b, err := json.Marshal(Request{Model: c.model, Messages: messages, Tools: defs, Stream: true, Thinking: Thinking{Type: options.Thinking}})
 	if err != nil {
 		return Response{}, err
 	}
@@ -55,10 +93,14 @@ func (c *Client) Stream(ctx context.Context, messages []Message, defs []ToolDefi
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		return Response{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.ReplaceAll(string(body), c.key, "[redacted]"))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		if readErr == nil && resp.StatusCode == http.StatusBadRequest && isMissingReasoning(body) {
+			return Response{}, ErrMissingReasoning
+		}
+		// Error bodies can echo credentials, history, and terminal controls.
+		return Response{}, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	r, err := parseSSE(resp.Body, defs, text)
+	r, err := parseSSE(resp.Body, defs, options)
 	if err != nil {
 		return Response{}, errors.New(strings.ReplaceAll(err.Error(), c.key, "[redacted]"))
 	}
@@ -70,9 +112,10 @@ type streamChunk struct {
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
-			Role      string `json:"role"`
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Role             string `json:"role"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
 				Index    int          `json:"index"`
 				ID       string       `json:"id"`
 				Type     string       `json:"type"`
@@ -83,7 +126,7 @@ type streamChunk struct {
 	} `json:"choices"`
 }
 
-func parseSSE(reader io.Reader, defs []ToolDefinition, text func(string)) (Response, error) {
+func parseSSE(reader io.Reader, defs []ToolDefinition, options StreamOptions) (Response, error) {
 	r := Response{Message: Message{Role: "assistant"}}
 	calls := map[int]*ToolCall{}
 	finished, done := false, false
@@ -102,6 +145,11 @@ func parseSSE(reader io.Reader, defs []ToolDefinition, text func(string)) (Respo
 			done = true
 			return nil
 		}
+		// Unmarshal silently replaces invalid UTF-8 in JSON strings.
+		// Reject the original event before that information is lost.
+		if !utf8.ValidString(payload) {
+			return errors.New("SSE JSON is not UTF-8")
+		}
 		var chunk streamChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			return fmt.Errorf("invalid SSE JSON: %w", err)
@@ -119,9 +167,13 @@ func parseSSE(reader io.Reader, defs []ToolDefinition, text func(string)) (Respo
 		if ch.Delta.Role != "" && ch.Delta.Role != "assistant" {
 			return errors.New("invalid delta role")
 		}
+		r.Message.ReasoningContent += ch.Delta.ReasoningContent
+		if options.Reasoning != nil && ch.Delta.ReasoningContent != "" {
+			options.Reasoning(ch.Delta.ReasoningContent)
+		}
 		r.Message.Content += ch.Delta.Content
-		if text != nil && ch.Delta.Content != "" {
-			text(ch.Delta.Content)
+		if options.Text != nil && ch.Delta.Content != "" {
+			options.Text(ch.Delta.Content)
 		}
 		for _, d := range ch.Delta.ToolCalls {
 			if d.Index < 0 || d.Index >= 16 {
