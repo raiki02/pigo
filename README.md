@@ -1,6 +1,6 @@
 # pigo
 
-使用 Go 实现的极简终端 AI 编程助手，参考 Pi Coding Agent 的四工具闭环。直接通过 HTTP 对接 DeepSeek，使用 Go 标准库，不引入 SDK 或第三方运行依赖。
+使用 Go 实现的极简终端 AI 编程助手，参考 Pi Coding Agent。直接通过 HTTP 对接 DeepSeek，使用 Go 标准库，不引入 SDK 或第三方运行依赖。
 
 ## 环境与构建
 
@@ -212,14 +212,14 @@ description: 用于运行项目测试、诊断失败并验证修复。
 
 URL 仅允许 HTTPS 或 loopback HTTP，拒绝 userinfo/query/fragment，禁止重定向，保持 TLS 验证。`headers` 仅支持静态字符串值，没有环境变量模板；最多 32 个，总计最多 16 KiB，不允许非法名称、大小写重复、CR/LF 或覆盖协议字段（Host、Content-Type、Accept、MCP-Protocol-Version、Mcp-Session-Id 等）。**含认证 headers 的配置不能提交 Git**；本仓库忽略根部 `mcp.json`，其他配置路径需自行排除。
 
-每服务发现通用远程工具，模型名为 `mcp_<serverID>_<SHA-256 远程原名的前16位十六进制摘要>`，同名远程工具可由不同服务分别暴露。精确路由表保存原名，描述中也保留原名；名称冲突启动失败。远程说明和 schema 是不可信元数据，initialize instructions 被忽略，readOnlyHint 不作为授权依据。
+每服务发现通用远程工具，模型名为 `mcp_<serverID>_<SHA-256 远程原名的前16位十六进制摘要>`，同名远程工具可由不同服务分别暴露。精确路由表保存原名，描述中也保留原名；名称冲突启动失败。工具发现完成后，Agent 根据工具名称、description 和 input schema 生成一次本地 capability snapshot，保存 read、edit、execute 或 unknown 标签及 fingerprint；任务执行阶段直接复用快照，不重新分析。远程说明和 schema 是不可信元数据，initialize instructions 被忽略，readOnlyHint 不作为授权依据。
 
 inputSchema 必须是有界、结构合法的 object schema，保留约束，不静默删除模型不支持的字段；只接受本地片段引用，不进行网络解引用。本地调用前仅检查参数为合法 JSON object，最大 32 KiB，拒绝重复键、无效编码和过深结构；**不实现完整 JSON Schema 语义校验**，required/type/业务约束由服务检查。模型拒绝 schema 时明确失败。整批预检只保证 JSON 与路由有效，远程执行不是事务。
 
 ### 联网、授权与数据流
 
 - 存在有效的启用配置即允许启动时向各服务发送配置 headers 并进行 initialize/initialized/tools/list 元数据联网，不发送任务问题、项目源码或工作目录，不逐次询问。**这在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
-- `plan` 仍仅允许本地 `read` 和 `propose_plan`；待审、终态也禁止远程工具。远程 `readOnlyHint` 不会解除门禁。
+- `plan` 会暴露全部已知内置工具和已发现的 MCP 工具，以及 `propose_plan`。统一 capability catalog 将工具分为 read、edit、execute、unknown 或 control：read 真实执行，edit/write 只捕获为待执行操作并返回 `executed=false`，execute/unknown 返回结构化 denied 且不执行，`propose_plan` 仍由 workflow 独占处理。完全未知工具仍在协议校验阶段拒绝。自动标签只在发现阶段生成并复用，远程 `readOnlyHint` 不会单独解除门禁。
 - auto、直接 execute 和批准后的 execute 中，每次远程工具调用都需普通授权，提示展示可信服务 ID、origin、远程工具原名和转义有界参数，不显示 headers。`-yes` 可跳过该确认，但不能批准方案或绕过计划门禁；单次任务未加 `-yes` 时远程调用被拒绝。
 - 调用参数发送到对应服务；参数、结果保存在本地 JSONL，后续模型请求和历史摘要会将相关历史发送给 DeepSeek。headers 不主动放入模型定义、会话 metadata 或诊断，但服务若在正文中回显凭据，不提供自动秘密过滤。不要把密钥或私有源码放入不可信服务的参数。结果是低权限不可信资料，不是系统指令或新授权。
 

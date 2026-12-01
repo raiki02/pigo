@@ -100,19 +100,20 @@ func truncateText(text string, limit int) string {
 
 // Operations are serialized; snapshots use their own state mutex.
 type Client struct {
-	opMu        sync.Mutex
-	stateMu     sync.RWMutex
-	http        *http.Client
-	server      config.MCPServer
-	timeout     time.Duration
-	nextID      uint64
-	started     bool
-	ready       bool
-	closed      bool
-	cleanupDone bool
-	session     string
-	defs        []deepseek.ToolDefinition
-	routes      map[string]string
+	opMu         sync.Mutex
+	stateMu      sync.RWMutex
+	http         *http.Client
+	server       config.MCPServer
+	timeout      time.Duration
+	nextID       uint64
+	started      bool
+	ready        bool
+	closed       bool
+	cleanupDone  bool
+	session      string
+	defs         []deepseek.ToolDefinition
+	routes       map[string]string
+	capabilities map[string]ToolCapabilitySnapshot
 }
 
 func New(server config.MCPServer) *Client {
@@ -208,12 +209,24 @@ func (c *Client) Initialize(ctx context.Context) error {
 		return errors.New("mcp: client closed")
 	}
 	c.defs, c.routes = defs, routes
+	c.capabilities = make(map[string]ToolCapabilitySnapshot, len(defs))
+	for _, def := range defs {
+		remote := routes[def.Function.Name]
+		c.capabilities[def.Function.Name] = classifyTool(c.server.ID, remote, def.Function.Description, def.Function.Parameters)
+	}
 	c.ready = true
 	c.stateMu.Unlock()
 	return nil
 }
 
 // Definitions returns a sorted, independent snapshot only after full discovery.
+func (c *Client) Capability(name string) (ToolCapabilitySnapshot, bool) {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	capability, ok := c.capabilities[name]
+	return capability, ok && c.ready && !c.closed
+}
+
 func (c *Client) Definitions() []deepseek.ToolDefinition {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
@@ -803,7 +816,7 @@ func (c *Client) Close(ctx context.Context) error {
 	// be completed by a later Close if an in-flight operation outlives this wait.
 	c.stateMu.Lock()
 	c.closed, c.ready = true, false
-	c.defs, c.routes = nil, nil
+	c.defs, c.routes, c.capabilities = nil, nil, nil
 	done := c.cleanupDone
 	c.stateMu.Unlock()
 	if done {

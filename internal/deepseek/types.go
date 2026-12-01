@@ -63,8 +63,17 @@ func ValidateResponse(r Response, defs []ToolDefinition) error {
 	}
 	ids := map[string]bool{}
 	for _, c := range calls {
-		if c.ID == "" || ids[c.ID] || c.Type != "function" || !known[c.Function.Name] {
-			return errors.New("invalid, duplicate, or unknown tool call")
+		if c.ID == "" {
+			return errors.New("tool call has empty id")
+		}
+		if ids[c.ID] {
+			return fmt.Errorf("duplicate tool call id: %s", c.ID)
+		}
+		if c.Type != "function" {
+			return fmt.Errorf("invalid tool call type: %s", c.Type)
+		}
+		if !known[c.Function.Name] {
+			return fmt.Errorf("unknown tool call: %s", c.Function.Name)
 		}
 		ids[c.ID] = true
 		var obj map[string]json.RawMessage

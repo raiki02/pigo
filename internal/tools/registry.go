@@ -25,6 +25,18 @@ const MaxOutput = 64 << 10
 
 var ErrBusinessLocked = errors.New("business execution is locked")
 
+func builtinCapability(name string) mcp.ToolCapability {
+	switch name {
+	case "read":
+		return mcp.CapabilityRead
+	case "write", "edit":
+		return mcp.CapabilityEdit
+	case "bash":
+		return mcp.CapabilityExecute
+	}
+	return mcp.CapabilityUnknown
+}
+
 type Authorize func(context.Context, deepseek.ToolCall) bool
 
 // RemoteClient exposes a completed service discovery snapshot.
@@ -38,6 +50,10 @@ type RemoteClient interface {
 	ToolIdentity(name string) (serverID, origin, remoteName string, ok bool)
 }
 
+type capabilityProvider interface {
+	Capability(name string) (mcp.ToolCapabilitySnapshot, bool)
+}
+
 var _ RemoteClient = (*mcp.Client)(nil)
 
 // RemoteToolInfo is trusted local identity metadata, not remote service metadata.
@@ -49,8 +65,16 @@ type RemoteToolInfo struct {
 }
 
 type remoteRoute struct {
-	info   RemoteToolInfo
-	client RemoteClient
+	info       RemoteToolInfo
+	client     RemoteClient
+	capability mcp.ToolCapabilitySnapshot
+}
+
+type PendingOperation struct {
+	ToolName    string
+	Arguments   string
+	Capability  mcp.ToolCapability
+	Fingerprint string
 }
 
 type Registry struct {
@@ -60,9 +84,11 @@ type Registry struct {
 	sessionPath     string
 	sessionInfo     os.FileInfo
 	businessAllowed bool
+	planningAllowed bool
 	remoteDefs      []deepseek.ToolDefinition
 	remoteTools     map[string]remoteRoute
 	remoteVersion   uint64
+	pending         []PendingOperation
 }
 type args struct {
 	Path    *string `json:"path,omitempty"`
@@ -103,6 +129,44 @@ func New(workdir string, timeout time.Duration, auth Authorize) (*Registry, erro
 // Like tool execution, permission changes must be serialized by the caller.
 func (r *Registry) SetBusinessAllowed(allowed bool) {
 	r.businessAllowed = allowed
+	r.planningAllowed = false
+}
+
+func (r *Registry) SetPlanningAllowed(allowed bool) {
+	r.planningAllowed = allowed
+	r.businessAllowed = false
+}
+
+func (r *Registry) PendingOperations() []PendingOperation {
+	return append([]PendingOperation(nil), r.pending...)
+}
+
+func (r *Registry) ApplyPendingOperations(ctx context.Context) error {
+	pending := r.PendingOperations()
+	for _, operation := range pending {
+		if route, ok := r.remoteTools[operation.ToolName]; ok {
+			if route.capability.Fingerprint != operation.Fingerprint || route.capability.Capability != mcp.CapabilityEdit {
+				return errors.New("MCP: pending operation is stale")
+			}
+		} else if operation.Fingerprint != "builtin-"+operation.ToolName {
+			return errors.New("pending operation is stale")
+		}
+		call := deepseek.ToolCall{ID: "pending", Type: "function", Function: deepseek.FunctionCall{Name: operation.ToolName, Arguments: operation.Arguments}}
+		if err := r.Validate(call); err != nil {
+			return err
+		}
+		if result := r.Execute(ctx, call); strings.Contains(result, `"error"`) {
+			return errors.New("pending operation failed")
+		}
+	}
+	r.pending = nil
+	return nil
+}
+
+func (r *Registry) capture(name, arguments string, capability mcp.ToolCapability, fingerprint string) string {
+	r.pending = append(r.pending, PendingOperation{ToolName: name, Arguments: arguments, Capability: capability, Fingerprint: fingerprint})
+	b, _ := json.Marshal(map[string]any{"status": "captured", "executed": false, "message": "Operation recorded for later approval and was not applied."})
+	return string(b)
 }
 
 // SetRemote atomically registers all service snapshots without network I/O.
@@ -135,7 +199,17 @@ func (r *Registry) SetRemote(clients ...RemoteClient) error {
 				name != mcp.ModelName(id, remote) || def.Type != "function" || mcp.ValidateSchema(def.Function.Parameters) != nil {
 				return errors.New("MCP: invalid or conflicting tool snapshot")
 			}
-			identities[name] = remoteRoute{info: RemoteToolInfo{Source: id, Origin: origin, RemoteName: remote}, client: client}
+			var capability mcp.ToolCapabilitySnapshot
+			if provider, supported := client.(capabilityProvider); supported {
+				var capabilityOK bool
+				capability, capabilityOK = provider.Capability(name)
+				if !capabilityOK || capability.ServerID != id || capability.RemoteName != remote || capability.Fingerprint == "" {
+					return errors.New("MCP: invalid capability snapshot")
+				}
+			} else {
+				capability = mcp.ToolCapabilitySnapshot{ServerID: id, RemoteName: remote, Capability: mcp.CapabilityUnknown, ClassifierVersion: "unavailable"}
+			}
+			identities[name] = remoteRoute{info: RemoteToolInfo{Source: id, Origin: origin, RemoteName: remote}, client: client, capability: capability}
 			def.Function.Parameters = append(json.RawMessage(nil), def.Function.Parameters...)
 			snapshot = append(snapshot, def)
 		}
@@ -170,6 +244,21 @@ func (r *Registry) RemoteTool(name string) (RemoteToolInfo, bool) {
 
 // Definitions returns builtins followed by the frozen remote snapshots, with
 // independent parameter storage on every call. Global Definitions stays builtin-only.
+func (r *Registry) PlanningDefinitions() []deepseek.ToolDefinition {
+	return r.Definitions()
+}
+
+func (r *Registry) Capability(name string) (mcp.ToolCapability, bool) {
+	if capability := builtinCapability(name); capability != mcp.CapabilityUnknown {
+		return capability, true
+	}
+	route, ok := r.remoteTools[name]
+	if !ok {
+		return mcp.CapabilityUnknown, false
+	}
+	return route.capability.Capability, true
+}
+
 func (r *Registry) Definitions() []deepseek.ToolDefinition {
 	defs := Definitions()
 	for _, def := range r.remoteDefs {
@@ -180,14 +269,17 @@ func (r *Registry) Definitions() []deepseek.ToolDefinition {
 }
 
 func (r *Registry) checkBusinessAllowed(name string) error {
-	if _, remote := r.RemoteTool(name); remote && !r.businessAllowed {
+	if r.planningAllowed {
+		if _, known := r.Capability(name); known {
+			return nil
+		}
 		return ErrBusinessLocked
 	}
-	switch name {
-	case "write", "edit", "bash":
-		if !r.businessAllowed {
-			return ErrBusinessLocked
-		}
+	if _, remote := r.remoteTools[name]; remote && !r.businessAllowed {
+		return ErrBusinessLocked
+	}
+	if builtinCapability(name) != mcp.CapabilityRead && !r.businessAllowed {
+		return ErrBusinessLocked
 	}
 	return nil
 }
@@ -285,9 +377,8 @@ func parse(name, raw string) (args, error) {
 	return a, nil
 }
 func (r *Registry) Validate(c deepseek.ToolCall) error {
-	if _, remote := r.RemoteTool(c.Function.Name); remote {
-		if err := r.remoteTools[c.Function.Name].client.Validate(c.Function.Name, c.Function.Arguments); err != nil {
-			// Do not copy client errors/arguments into model or terminal output.
+	if route, remote := r.remoteTools[c.Function.Name]; remote {
+		if err := route.client.Validate(c.Function.Name, c.Function.Arguments); err != nil {
 			return errors.New("MCP: invalid or unavailable tool arguments")
 		}
 		return r.checkBusinessAllowed(c.Function.Name)
@@ -301,13 +392,43 @@ func ErrorResult(err error) string {
 	b, _ := json.Marshal(map[string]string{"error": err.Error()})
 	return string(b)
 }
+
+func planningDenied(capability mcp.ToolCapability) string {
+	b, _ := json.Marshal(map[string]any{
+		"status": "denied", "capability": capability, "executed": false,
+		"message": "This capability is not allowed during planning.",
+	})
+	return string(b)
+}
+
 func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
-	if _, remote := r.RemoteTool(c.Function.Name); remote {
+	if route, remote := r.remoteTools[c.Function.Name]; remote {
+		if r.planningAllowed {
+			switch route.capability.Capability {
+			case mcp.CapabilityRead:
+				return r.executeRemote(ctx, c)
+			case mcp.CapabilityEdit:
+				return r.capture(c.Function.Name, c.Function.Arguments, route.capability.Capability, route.capability.Fingerprint)
+			default:
+				return planningDenied(route.capability.Capability)
+			}
+		}
 		return r.executeRemote(ctx, c)
 	}
 	a, err := parse(c.Function.Name, c.Function.Arguments)
 	if err != nil {
 		return ErrorResult(err)
+	}
+	if r.planningAllowed {
+		switch builtinCapability(c.Function.Name) {
+		case mcp.CapabilityRead:
+		case mcp.CapabilityEdit:
+			return r.capture(c.Function.Name, c.Function.Arguments, mcp.CapabilityEdit, "builtin-"+c.Function.Name)
+		case mcp.CapabilityExecute:
+			return planningDenied(mcp.CapabilityExecute)
+		default:
+			return planningDenied(mcp.CapabilityUnknown)
+		}
 	}
 	if err = r.checkBusinessAllowed(c.Function.Name); err != nil {
 		return ErrorResult(err)
@@ -353,7 +474,8 @@ func (r *Registry) executeRemote(ctx context.Context, c deepseek.ToolCall) strin
 	if err := ctx.Err(); err != nil {
 		return ErrorResult(err)
 	}
-	if r.Authorize == nil || !r.Authorize(ctx, c) {
+	route := r.remoteTools[c.Function.Name]
+	if !(r.planningAllowed && route.capability.Capability == mcp.CapabilityRead) && (r.Authorize == nil || !r.Authorize(ctx, c)) {
 		return ErrorResult(errors.New("permission denied"))
 	}
 	if err := ctx.Err(); err != nil {
@@ -366,7 +488,6 @@ func (r *Registry) executeRemote(ctx context.Context, c deepseek.ToolCall) strin
 	if version != r.remoteVersion {
 		return ErrorResult(errors.New("MCP: registration changed during authorization"))
 	}
-	route := r.remoteTools[c.Function.Name]
 	result, err := route.client.Call(ctx, c.Function.Name, c.Function.Arguments)
 	if err != nil && !result.IsError {
 		result = mcp.Result{IsError: true, Error: "call_failed"}

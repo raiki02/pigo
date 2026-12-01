@@ -220,7 +220,11 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 	if err := a.appendWorkflow(w); err != nil {
 		return err
 	}
-	a.Tools.SetBusinessAllowed(w.Phase != session.PhasePlanning)
+	if w.Phase == session.PhasePlanning {
+		a.Tools.SetPlanningAllowed(true)
+	} else {
+		a.Tools.SetBusinessAllowed(true)
+	}
 	return a.runWorkflow(ctx, w, defs, prepared)
 }
 
