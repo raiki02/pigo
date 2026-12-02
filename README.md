@@ -181,12 +181,12 @@ a.TurnStoppedHook = func(ctx context.Context, event agent.TurnStoppedEvent) erro
 
 ## 项目级 Skill
 
-新会话仅发现 `-workdir` 下的 `skills/<一级子目录>/SKILL.md`，不扫描全局、home、父目录、环境指定位置、`skill/` 或嵌套目录。目录不存在或为空时不影响启动；普通文件和没有 SKILL.md 的普通子目录会被忽略。
+新会话仅发现 `-workdir` 下的 `.pigo/skills/<一级子目录>/SKILL.md`，不再扫描根目录 `skills/`，也不扫描全局、home、父目录、环境指定位置、`skill/` 或嵌套目录。`.pigo` 或 `.pigo/skills` 不存在、Skill 根目录为空时不影响启动，Skill 发现不会创建目录；普通文件和没有 SKILL.md 的普通子目录会被忽略。
 
 示例布局：
 
 ```text
-<workdir>/skills/test-workflow/
+<workdir>/.pigo/skills/test-workflow/
   SKILL.md
   references/    # 可选资料，不自动注入
   scripts/       # 可选脚本，不自动执行
@@ -211,14 +211,14 @@ description: 用于运行项目测试、诊断失败并验证修复。
 - `name`、`description` 必填、非空且各出现一次。支持裸字符串、JSON 风格双引号字符串、YAML 风格单引号字符串（`''` 表示一个单引号）及注释。
 - name 最多 64 字节，匹配 `[a-z0-9]+(-[a-z0-9]+)*`，项目内唯一，不要求等于目录名；description 最多 1024 字节，必须是有效 UTF-8，不含 NUL 或控制字符。
 - 合法的其他单行 `key: value` 元数据会被忽略；多行值、数组、对象、锚点及嵌套结构不支持，会明确报错。包含复杂标点的文字建议使用引号。
-- frontmatter（含 BOM、分隔符及换行）最多 16 KiB；skills 根目录最多 256 个条目，最多 64 个 Skill，序列化 JSON 索引最多 32 KiB。
-- skills 根、一级目录及 SKILL.md 不允许符号链接，即使目标也在工作目录内；SKILL.md 必须是普通文件。无效元数据、重复名称、链接、特殊文件、读取失败或超限会使新会话初始化失败，并报告路径，不部分加载。
+- frontmatter（含 BOM、分隔符及换行）最多 16 KiB；`.pigo/skills` 根目录最多 256 个条目，最多 64 个 Skill，序列化 JSON 索引最多 32 KiB。
+- `.pigo`、`.pigo/skills` 根、一级目录及 SKILL.md 不允许符号链接，即使目标也在工作目录内；目录必须是真实目录，SKILL.md 必须是普通文件。无效元数据、重复名称、链接、特殊文件、读取失败或超限会使新会话初始化失败，并报告路径，不部分加载。
 
-启动只保存按相对路径排序的 name、description、path 索引，不加载正文。模型根据名称和描述匹配任务，先用现有 `read` 读取相关 SKILL.md；输出截断时可通过 `offset/limit` 按行分页继续读取，但不保证能完整恢复：超过 64 KiB 输出上限的单行，其被截断的尾部无法通过行 offset/limit 取得，需缩短或拆行，不能假定已完整读取。相对引用以 SKILL.md 所在目录为基准，例如 `skills/test-workflow/references/checklist.md`；工具工作目录不改变。
+启动只保存按相对路径排序的 name、description、path 索引，不加载正文。模型根据名称和描述匹配任务，先用现有 `read` 读取相关 SKILL.md；输出截断时可通过 `offset/limit` 按行分页继续读取，但不保证能完整恢复：超过 64 KiB 输出上限的单行，其被截断的尾部无法通过行 offset/limit 取得，需缩短或拆行，不能假定已完整读取。相对引用以 SKILL.md 所在目录为基准，例如 `.pigo/skills/test-workflow/references/checklist.md`；工具工作目录不改变。
 
 匹配属于提示驱动行为，不保证模型一定选择或遵循 Skill；没有专用 Skill 工具、`/skill` 指令或自动脚本执行器。Skill 是项目资料，不能覆盖系统边界、用户指令或授权；`write/edit/bash` 仍需原有确认，read 仍受文件边界和输出限制约束。
 
-恢复会话直接使用已保存的索引，不重新扫描，旧的无索引会话也不会自动升级。新增、修改或删除 Skill 后需新建会话刷新索引。索引是快照，但之后 read 的正文来自当前磁盘；文件消失会返回工具错误，已读取的历史结果仍保存在会话中。目录检查不是防御恶意并发文件替换的完整沙箱。
+恢复会话直接使用已保存的索引，不重新扫描，旧的无索引会话也不会自动升级。旧会话中的 `skills/...` 索引不会自动迁移；将 Skill 移到 `.pigo/skills` 后需新建会话刷新索引。新增、修改或删除 Skill 后也需新建会话刷新索引。索引是快照，但之后 read 的正文来自当前磁盘；文件消失会返回工具错误，已读取的历史结果仍保存在会话中。目录检查不是防御恶意并发文件替换的完整沙箱。
 
 ## 配置驱动的远程 MCP
 

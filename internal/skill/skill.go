@@ -211,7 +211,7 @@ func commentTail(tail string) bool {
 		(strings.TrimSpace(tail) == "" || strings.HasPrefix(strings.TrimSpace(tail), "#")))
 }
 
-// LoadIndex discovers only skills/<directory>/SKILL.md under the real root.
+// LoadIndex discovers only .pigo/skills/<directory>/SKILL.md under the real root.
 // No partial index is returned on error. It is intended for trusted local
 // workspaces, not as a sandbox against malicious concurrent directory changes.
 func LoadIndex(root string) (string, error) {
@@ -230,28 +230,38 @@ func LoadIndex(root string) (string, error) {
 	if !info.IsDir() {
 		return "", pathError(".", errors.New("workspace must be a directory"))
 	}
-	skillsPath := filepath.Join(root, "skills")
+	pigoDir, err := openChecked(filepath.Join(root, ".pigo"), true)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", pathError(".pigo", err)
+	}
+	defer pigoDir.Close()
+
+	skillsRoot := filepath.Join(".pigo", "skills")
+	skillsPath := filepath.Join(root, skillsRoot)
 	dir, err := openChecked(skillsPath, true)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
 		}
-		return "", pathError("skills", err)
+		return "", pathError(skillsRoot, err)
 	}
 	defer dir.Close()
 	// Read one extra entry to detect overflow, without listing an unbounded dir.
 	children, err := dir.ReadDir(maxEntries + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", pathError("skills", err)
+		return "", pathError(skillsRoot, err)
 	}
 	if len(children) > maxEntries {
-		return "", pathError("skills", fmt.Errorf("directory exceeds %d entries", maxEntries))
+		return "", pathError(skillsRoot, fmt.Errorf("directory exceeds %d entries", maxEntries))
 	}
 	sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
 	var index []entry
 	names := make(map[string]string)
 	for _, child := range children {
-		relDir := filepath.Join("skills", child.Name())
+		relDir := filepath.Join(skillsRoot, child.Name())
 		absDir := filepath.Join(root, relDir)
 		info, err := os.Lstat(absDir)
 		if err != nil {
@@ -299,10 +309,10 @@ func LoadIndex(root string) (string, error) {
 	sort.Slice(index, func(i, j int) bool { return index[i].Path < index[j].Path })
 	data, err := json.Marshal(index)
 	if err != nil {
-		return "", pathError("skills", err)
+		return "", pathError(skillsRoot, err)
 	}
 	if len(data) > maxIndex {
-		return "", pathError("skills", fmt.Errorf("serialized index exceeds %d bytes", maxIndex))
+		return "", pathError(skillsRoot, fmt.Errorf("serialized index exceeds %d bytes", maxIndex))
 	}
 	return string(data), nil
 }
