@@ -1,0 +1,531 @@
+=== RUN   TestMeasureSource
+    measure_test.go:93: DATA source,1,4,33824,33824,33824,80008,80008,80008
+    measure_test.go:93: DATA source,1,23,310405,203217,85830,3289377,2987671,1223246
+    measure_test.go:93: DATA source,2,4,55822,55822,55822,169377,169377,169377
+    measure_test.go:93: DATA source,2,23,310405,203038,63405,3726914,3341831,1239517
+    measure_test.go:93: DATA source,3,4,68119,68119,68119,203414,203414,203414
+    measure_test.go:93: DATA source,3,23,310405,202917,56740,3941203,3443630,1509946
+    measure_test.go:93: DATA source,4,4,83719,83719,83719,147373,147373,147373
+    measure_test.go:93: DATA source,4,23,310405,202977,69285,3725879,3340901,1408618
+    measure_test.go:93: DATA source,5,4,72108,72108,72108,242470,242470,242470
+    measure_test.go:93: DATA source,5,23,310405,202978,30817,4353836,3656804,1215421
+    measure_test.go:93: DATA source,6,4,47801,47801,47801,164820,164820,164820
+    measure_test.go:93: DATA source,6,23,310405,202977,38553,3773100,3337182,1415882
+    measure_test.go:93: DATA source,7,4,72746,72746,72746,145802,145802,145802
+    measure_test.go:93: DATA source,7,23,310405,203097,24521,3863249,3302942,1367788
+    measure_test.go:93: DATA source,8,4,48297,48297,48297,119327,119327,119327
+    measure_test.go:93: DATA source,8,23,310405,203037,43620,3566924,3091367,1511838
+    measure_test.go:93: DATA source,9,4,35764,35764,35764,67757,67757,67757
+    measure_test.go:93: DATA source,9,23,310405,203457,58911,2940098,2546004,1526104
+    measure_test.go:93: DATA source,10,4,60199,60199,60199,139597,139597,139597
+    measure_test.go:93: DATA source,10,23,310405,203217,79740,3480776,3082582,1389886
+    measure_test.go:93: DATA source,11,4,42110,42110,42110,132068,132068,132068
+    measure_test.go:93: DATA source,11,23,310405,203155,77358,3135067,2875021,1532169
+    measure_test.go:93: DATA source,12,4,71892,71892,71892,147798,147798,147798
+    measure_test.go:93: DATA source,12,23,310405,202917,25885,4282898,3535064,1323487
+    measure_test.go:93: DATA source,13,4,77481,77481,77481,174656,174656,174656
+    measure_test.go:93: DATA source,13,23,310405,203097,37591,3629495,3168820,1710514
+    measure_test.go:93: DATA source,14,4,30888,30888,30888,73178,73178,73178
+    measure_test.go:93: DATA source,14,23,310405,203277,85023,2906141,2581860,1414560
+    measure_test.go:93: DATA source,15,4,60836,60836,60836,120711,120711,120711
+    measure_test.go:93: DATA source,15,23,310405,202977,37565,3733923,3257253,1372831
+    measure_test.go:93: DATA source,16,4,53756,53756,53756,116343,116343,116343
+    measure_test.go:93: DATA source,16,23,310405,203216,50162,3418219,2984898,1344649
+    measure_test.go:93: DATA source,17,4,80566,80566,80566,178913,178913,178913
+    measure_test.go:93: DATA source,17,23,310405,203036,63747,3722449,3346494,1493115
+    measure_test.go:93: DATA source,18,4,57700,57700,57700,133594,133594,133594
+    measure_test.go:93: DATA source,18,23,310405,203037,52901,3943115,3419806,1127172
+    measure_test.go:93: DATA source,19,4,56688,56688,56688,114476,114476,114476
+    measure_test.go:93: DATA source,19,23,310405,203158,28356,3712615,3143612,1412370
+    measure_test.go:93: DATA source,20,4,27177,27177,27177,66876,66876,66876
+    measure_test.go:93: DATA source,20,23,310405,203157,79343,3160525,2884081,1187710
+    measure_test.go:93: DATA source,21,4,35910,35910,35910,91449,91449,91449
+    measure_test.go:93: DATA source,21,23,310405,203216,85160,3140305,2878624,1323991
+    measure_test.go:93: DATA source,22,4,80675,80675,80675,225846,225846,225846
+    measure_test.go:93: DATA source,22,23,310405,203037,79597,3584963,3225454,1752256
+    measure_test.go:93: DATA source,23,4,69661,69661,69661,175604,175604,175604
+    measure_test.go:93: DATA source,23,23,310405,203097,27101,4008557,3347050,1540207
+    measure_test.go:93: DATA source,24,4,40015,40015,40015,99398,99398,99398
+    measure_test.go:93: DATA source,24,23,310405,203216,83064,3404980,3014839,1340012
+    measure_test.go:93: DATA source,25,4,53976,53976,53976,83909,83909,83909
+    measure_test.go:93: DATA source,25,23,310405,202975,28545,4325972,3516009,1060265
+    measure_test.go:93: DATA source,26,4,100824,100824,100824,257822,257822,257822
+    measure_test.go:93: DATA source,26,23,310405,202918,37633,3878876,3411690,1538847
+    measure_test.go:93: DATA source,27,4,80928,80928,80928,238635,238635,238635
+    measure_test.go:93: DATA source,27,23,310405,202917,16989,3914672,3351791,1653053
+    measure_test.go:93: DATA source,28,4,20495,20495,20495,42729,42729,42729
+    measure_test.go:93: DATA source,28,23,310405,203337,65853,3035304,2676379,1543144
+    measure_test.go:93: DATA source,29,4,22577,22577,22577,48921,48921,48921
+    measure_test.go:93: DATA source,29,23,310405,203217,49513,3499605,2991014,1256763
+    measure_test.go:93: DATA source,30,4,92165,92165,92165,215880,215880,215880
+    measure_test.go:93: DATA source,30,23,310405,203037,42032,4168245,3505598,1480280
+--- PASS: TestMeasureSource (3.23s)
+=== RUN   TestMeasureRecovery
+=== RUN   TestMeasureRecovery/1
+    measure_test.go:185: DATA recovery,1,503,4,1
+=== RUN   TestMeasureRecovery/2
+    measure_test.go:185: DATA recovery,2,429,4,1
+=== RUN   TestMeasureRecovery/3
+    measure_test.go:185: DATA recovery,3,503,4,1
+=== RUN   TestMeasureRecovery/4
+    measure_test.go:185: DATA recovery,4,429,4,1
+=== RUN   TestMeasureRecovery/5
+    measure_test.go:185: DATA recovery,5,503,4,1
+=== RUN   TestMeasureRecovery/6
+    measure_test.go:185: DATA recovery,6,429,4,1
+=== RUN   TestMeasureRecovery/7
+    measure_test.go:185: DATA recovery,7,503,4,1
+=== RUN   TestMeasureRecovery/8
+    measure_test.go:185: DATA recovery,8,429,4,1
+=== RUN   TestMeasureRecovery/9
+    measure_test.go:185: DATA recovery,9,503,4,1
+=== RUN   TestMeasureRecovery/10
+    measure_test.go:185: DATA recovery,10,429,4,1
+=== RUN   TestMeasureRecovery/11
+    measure_test.go:185: DATA recovery,11,503,4,1
+=== RUN   TestMeasureRecovery/12
+    measure_test.go:185: DATA recovery,12,429,4,1
+=== RUN   TestMeasureRecovery/13
+    measure_test.go:185: DATA recovery,13,503,4,1
+=== RUN   TestMeasureRecovery/14
+    measure_test.go:185: DATA recovery,14,429,4,1
+=== RUN   TestMeasureRecovery/15
+    measure_test.go:185: DATA recovery,15,503,4,1
+=== RUN   TestMeasureRecovery/16
+    measure_test.go:185: DATA recovery,16,429,4,1
+=== RUN   TestMeasureRecovery/17
+    measure_test.go:185: DATA recovery,17,503,4,1
+=== RUN   TestMeasureRecovery/18
+    measure_test.go:185: DATA recovery,18,429,4,1
+=== RUN   TestMeasureRecovery/19
+    measure_test.go:185: DATA recovery,19,503,4,1
+=== RUN   TestMeasureRecovery/20
+    measure_test.go:185: DATA recovery,20,429,4,1
+=== RUN   TestMeasureRecovery/21
+    measure_test.go:185: DATA recovery,21,503,4,1
+=== RUN   TestMeasureRecovery/22
+    measure_test.go:185: DATA recovery,22,429,4,1
+=== RUN   TestMeasureRecovery/23
+    measure_test.go:185: DATA recovery,23,503,4,1
+=== RUN   TestMeasureRecovery/24
+    measure_test.go:185: DATA recovery,24,429,4,1
+=== RUN   TestMeasureRecovery/25
+    measure_test.go:185: DATA recovery,25,503,4,1
+=== RUN   TestMeasureRecovery/26
+    measure_test.go:185: DATA recovery,26,429,4,1
+=== RUN   TestMeasureRecovery/27
+    measure_test.go:185: DATA recovery,27,503,4,1
+=== RUN   TestMeasureRecovery/28
+    measure_test.go:185: DATA recovery,28,429,4,1
+=== RUN   TestMeasureRecovery/29
+    measure_test.go:185: DATA recovery,29,503,4,1
+=== RUN   TestMeasureRecovery/30
+    measure_test.go:185: DATA recovery,30,429,4,1
+--- PASS: TestMeasureRecovery (8.54s)
+    --- PASS: TestMeasureRecovery/1 (0.29s)
+    --- PASS: TestMeasureRecovery/2 (0.28s)
+    --- PASS: TestMeasureRecovery/3 (0.28s)
+    --- PASS: TestMeasureRecovery/4 (0.28s)
+    --- PASS: TestMeasureRecovery/5 (0.28s)
+    --- PASS: TestMeasureRecovery/6 (0.28s)
+    --- PASS: TestMeasureRecovery/7 (0.28s)
+    --- PASS: TestMeasureRecovery/8 (0.28s)
+    --- PASS: TestMeasureRecovery/9 (0.29s)
+    --- PASS: TestMeasureRecovery/10 (0.28s)
+    --- PASS: TestMeasureRecovery/11 (0.29s)
+    --- PASS: TestMeasureRecovery/12 (0.29s)
+    --- PASS: TestMeasureRecovery/13 (0.28s)
+    --- PASS: TestMeasureRecovery/14 (0.28s)
+    --- PASS: TestMeasureRecovery/15 (0.28s)
+    --- PASS: TestMeasureRecovery/16 (0.28s)
+    --- PASS: TestMeasureRecovery/17 (0.28s)
+    --- PASS: TestMeasureRecovery/18 (0.29s)
+    --- PASS: TestMeasureRecovery/19 (0.28s)
+    --- PASS: TestMeasureRecovery/20 (0.28s)
+    --- PASS: TestMeasureRecovery/21 (0.28s)
+    --- PASS: TestMeasureRecovery/22 (0.28s)
+    --- PASS: TestMeasureRecovery/23 (0.28s)
+    --- PASS: TestMeasureRecovery/24 (0.29s)
+    --- PASS: TestMeasureRecovery/25 (0.29s)
+    --- PASS: TestMeasureRecovery/26 (0.28s)
+    --- PASS: TestMeasureRecovery/27 (0.29s)
+    --- PASS: TestMeasureRecovery/28 (0.29s)
+    --- PASS: TestMeasureRecovery/29 (0.29s)
+    --- PASS: TestMeasureRecovery/30 (0.29s)
+=== RUN   TestMeasureReports
+    measure_test.go:233: DATA reports,1,0,98289
+    measure_test.go:233: DATA reports,2,1,98289
+    measure_test.go:233: DATA reports,3,2,98289
+    measure_test.go:233: DATA reports,4,3,98289
+    measure_test.go:233: DATA reports,5,4,98289
+    measure_test.go:233: DATA reports,6,5,98289
+    measure_test.go:233: DATA reports,7,6,98289
+    measure_test.go:233: DATA reports,8,7,98289
+    measure_test.go:233: DATA reports,9,0,98289
+    measure_test.go:233: DATA reports,10,1,98289
+    measure_test.go:233: DATA reports,11,2,98289
+    measure_test.go:233: DATA reports,12,3,98289
+    measure_test.go:233: DATA reports,13,4,98289
+    measure_test.go:233: DATA reports,14,5,98289
+    measure_test.go:233: DATA reports,15,6,98289
+    measure_test.go:233: DATA reports,16,7,98289
+    measure_test.go:233: DATA reports,17,0,98289
+    measure_test.go:233: DATA reports,18,1,98289
+    measure_test.go:233: DATA reports,19,2,98289
+    measure_test.go:233: DATA reports,20,3,98289
+    measure_test.go:233: DATA reports,21,4,98289
+    measure_test.go:233: DATA reports,22,5,98289
+    measure_test.go:233: DATA reports,23,6,98289
+    measure_test.go:233: DATA reports,24,7,98289
+    measure_test.go:233: DATA reports,25,0,98289
+    measure_test.go:233: DATA reports,26,1,98289
+    measure_test.go:233: DATA reports,27,2,98289
+    measure_test.go:233: DATA reports,28,3,98289
+    measure_test.go:233: DATA reports,29,4,98289
+    measure_test.go:233: DATA reports,30,5,98289
+--- PASS: TestMeasureReports (0.17s)
+=== RUN   TestMeasureDispatch
+    measure_test.go:319: DATA dispatch,1,4,0,555125,441334
+    measure_test.go:319: DATA dispatch,2,4,0,530333,203333
+    measure_test.go:319: DATA dispatch,3,4,0,529917,195000
+    measure_test.go:319: DATA dispatch,4,4,0,519750,189083
+    measure_test.go:319: DATA dispatch,5,4,0,655542,208167
+    measure_test.go:319: DATA dispatch,6,4,0,537125,199666
+    measure_test.go:319: DATA dispatch,7,4,0,530750,198958
+    measure_test.go:319: DATA dispatch,8,4,0,596417,270875
+    measure_test.go:319: DATA dispatch,9,4,0,515584,202750
+    measure_test.go:319: DATA dispatch,10,4,0,532500,183500
+    measure_test.go:319: DATA dispatch,11,4,0,561041,298125
+    measure_test.go:319: DATA dispatch,12,4,0,544958,202167
+    measure_test.go:319: DATA dispatch,13,4,0,513833,209459
+    measure_test.go:319: DATA dispatch,14,4,0,542917,208583
+    measure_test.go:319: DATA dispatch,15,4,0,538000,337500
+    measure_test.go:319: DATA dispatch,16,4,0,572208,226000
+    measure_test.go:319: DATA dispatch,17,4,0,539083,210958
+    measure_test.go:319: DATA dispatch,18,4,0,511833,205125
+    measure_test.go:319: DATA dispatch,19,4,0,584583,209834
+    measure_test.go:319: DATA dispatch,20,4,0,522584,413416
+    measure_test.go:319: DATA dispatch,21,4,0,527208,210542
+    measure_test.go:319: DATA dispatch,22,4,0,511000,199333
+    measure_test.go:319: DATA dispatch,23,4,0,513458,206542
+    measure_test.go:319: DATA dispatch,24,4,0,673958,205167
+    measure_test.go:319: DATA dispatch,25,4,0,527708,213292
+    measure_test.go:319: DATA dispatch,26,4,0,525375,196417
+    measure_test.go:319: DATA dispatch,27,4,0,576291,210416
+    measure_test.go:319: DATA dispatch,28,4,0,543583,205334
+    measure_test.go:319: DATA dispatch,29,4,0,695416,215584
+    measure_test.go:319: DATA dispatch,30,4,0,506041,204666
+    measure_test.go:319: DATA dispatch,1,4,20,172941417,44026625
+    measure_test.go:319: DATA dispatch,2,4,20,177291875,43612542
+    measure_test.go:319: DATA dispatch,3,4,20,173791500,43447709
+    measure_test.go:319: DATA dispatch,4,4,20,172165667,42882333
+    measure_test.go:319: DATA dispatch,5,4,20,175310916,43489333
+    measure_test.go:319: DATA dispatch,6,4,20,173776334,43562000
+    measure_test.go:319: DATA dispatch,7,4,20,172099833,43685833
+    measure_test.go:319: DATA dispatch,8,4,20,174019750,43336708
+    measure_test.go:319: DATA dispatch,9,4,20,172221208,43154000
+    measure_test.go:319: DATA dispatch,10,4,20,172865250,43184542
+    measure_test.go:319: DATA dispatch,11,4,20,171716625,43302667
+    measure_test.go:319: DATA dispatch,12,4,20,173506667,43209250
+    measure_test.go:319: DATA dispatch,13,4,20,169230541,43759750
+    measure_test.go:319: DATA dispatch,14,4,20,172122959,43698709
+    measure_test.go:319: DATA dispatch,15,4,20,171205375,43058375
+    measure_test.go:319: DATA dispatch,16,4,20,171793500,43421541
+    measure_test.go:319: DATA dispatch,17,4,20,173374792,43466750
+    measure_test.go:319: DATA dispatch,18,4,20,172077750,43384875
+    measure_test.go:319: DATA dispatch,19,4,20,173500041,43550916
+    measure_test.go:319: DATA dispatch,20,4,20,173752833,44185042
+    measure_test.go:319: DATA dispatch,21,4,20,173363042,43048667
+    measure_test.go:319: DATA dispatch,22,4,20,174326541,43244875
+    measure_test.go:319: DATA dispatch,23,4,20,173750916,43608167
+    measure_test.go:319: DATA dispatch,24,4,20,172471167,43491791
+    measure_test.go:319: DATA dispatch,25,4,20,174190709,43674208
+    measure_test.go:319: DATA dispatch,26,4,20,174085375,43798166
+    measure_test.go:319: DATA dispatch,27,4,20,171825834,43768542
+    measure_test.go:319: DATA dispatch,28,4,20,172641167,43166500
+    measure_test.go:319: DATA dispatch,29,4,20,173360500,43653000
+    measure_test.go:319: DATA dispatch,30,4,20,173146542,43698625
+    measure_test.go:319: DATA dispatch,1,8,0,4299500,1152667
+    measure_test.go:319: DATA dispatch,2,8,0,3267959,1192458
+    measure_test.go:319: DATA dispatch,3,8,0,2965833,1960875
+    measure_test.go:319: DATA dispatch,4,8,0,2492542,914583
+    measure_test.go:319: DATA dispatch,5,8,0,2451708,899500
+    measure_test.go:319: DATA dispatch,6,8,0,2081583,868333
+    measure_test.go:319: DATA dispatch,7,8,0,1993041,697667
+    measure_test.go:319: DATA dispatch,8,8,0,1798208,1138958
+    measure_test.go:319: DATA dispatch,9,8,0,1724416,587625
+    measure_test.go:319: DATA dispatch,10,8,0,1935208,582792
+    measure_test.go:319: DATA dispatch,11,8,0,1749750,524292
+    measure_test.go:319: DATA dispatch,12,8,0,1669000,520792
+    measure_test.go:319: DATA dispatch,13,8,0,1517709,525625
+    measure_test.go:319: DATA dispatch,14,8,0,1409583,513500
+    measure_test.go:319: DATA dispatch,15,8,0,1588458,495916
+    measure_test.go:319: DATA dispatch,16,8,0,1398958,476292
+    measure_test.go:319: DATA dispatch,17,8,0,1589666,479416
+    measure_test.go:319: DATA dispatch,18,8,0,1307583,477750
+    measure_test.go:319: DATA dispatch,19,8,0,1346167,893084
+    measure_test.go:319: DATA dispatch,20,8,0,1403083,636084
+    measure_test.go:319: DATA dispatch,21,8,0,1252000,669416
+    measure_test.go:319: DATA dispatch,22,8,0,1223416,436042
+    measure_test.go:319: DATA dispatch,23,8,0,1214500,415083
+    measure_test.go:319: DATA dispatch,24,8,0,1248250,817958
+    measure_test.go:319: DATA dispatch,25,8,0,1197042,401084
+    measure_test.go:319: DATA dispatch,26,8,0,1133625,586625
+    measure_test.go:319: DATA dispatch,27,8,0,1127667,403291
+    measure_test.go:319: DATA dispatch,28,8,0,1416791,390500
+    measure_test.go:319: DATA dispatch,29,8,0,1132042,388625
+    measure_test.go:319: DATA dispatch,30,8,0,1195167,388125
+    measure_test.go:319: DATA dispatch,1,8,20,345035542,43046250
+    measure_test.go:319: DATA dispatch,2,8,20,346379583,42158000
+    measure_test.go:319: DATA dispatch,3,8,20,347637042,43926708
+    measure_test.go:319: DATA dispatch,4,8,20,342725792,43359333
+    measure_test.go:319: DATA dispatch,5,8,20,346023208,42700584
+    measure_test.go:319: DATA dispatch,6,8,20,345754375,44093250
+    measure_test.go:319: DATA dispatch,7,8,20,346781041,44302792
+    measure_test.go:319: DATA dispatch,8,8,20,347608666,43153250
+    measure_test.go:319: DATA dispatch,9,8,20,348315875,43552166
+    measure_test.go:319: DATA dispatch,10,8,20,345696584,42747084
+    measure_test.go:319: DATA dispatch,11,8,20,345660917,44054875
+    measure_test.go:319: DATA dispatch,12,8,20,346477125,44332625
+    measure_test.go:319: DATA dispatch,13,8,20,346265583,43792708
+    measure_test.go:319: DATA dispatch,14,8,20,345218666,43360000
+    measure_test.go:319: DATA dispatch,15,8,20,343889792,42862792
+    measure_test.go:319: DATA dispatch,16,8,20,346239292,43696042
+    measure_test.go:319: DATA dispatch,17,8,20,347093458,43342959
+    measure_test.go:319: DATA dispatch,18,8,20,347134625,42965125
+    measure_test.go:319: DATA dispatch,19,8,20,346130708,44293333
+    measure_test.go:319: DATA dispatch,20,8,20,347993625,43909042
+    measure_test.go:319: DATA dispatch,21,8,20,345721459,42567416
+    measure_test.go:319: DATA dispatch,22,8,20,343921375,42998625
+    measure_test.go:319: DATA dispatch,23,8,20,346739875,42873875
+    measure_test.go:319: DATA dispatch,24,8,20,346370125,43481042
+    measure_test.go:319: DATA dispatch,25,8,20,346821000,43413209
+    measure_test.go:319: DATA dispatch,26,8,20,346045541,44013792
+    measure_test.go:319: DATA dispatch,27,8,20,345887542,43615417
+    measure_test.go:319: DATA dispatch,28,8,20,344434750,42907750
+    measure_test.go:319: DATA dispatch,29,8,20,343780791,43488584
+    measure_test.go:319: DATA dispatch,30,8,20,344662250,44271875
+--- PASS: TestMeasureDispatch (18.90s)
+=== RUN   TestMicroProjection
+    recovery_test.go:274: messages JSON: original=592602 budget_only=199857 budget_and_micro=150738 bytes (74.56% smaller than original)
+--- PASS: TestMicroProjection (0.04s)
+PASS
+ok  	pigo/internal/agent	31.157s
+=== RUN   TestMeasureMCP
+=== RUN   TestMeasureMCP/1
+    measure_test.go:148: DATA mcp,1,120,19007166
+    measure_test.go:180: DATA breaker,1,12,3,9
+=== RUN   TestMeasureMCP/2
+    measure_test.go:148: DATA mcp,2,120,7142125
+    measure_test.go:180: DATA breaker,2,12,3,9
+=== RUN   TestMeasureMCP/3
+    measure_test.go:148: DATA mcp,3,120,6300917
+    measure_test.go:180: DATA breaker,3,12,3,9
+=== RUN   TestMeasureMCP/4
+    measure_test.go:148: DATA mcp,4,120,6976333
+    measure_test.go:180: DATA breaker,4,12,3,9
+=== RUN   TestMeasureMCP/5
+    measure_test.go:148: DATA mcp,5,120,7002416
+    measure_test.go:180: DATA breaker,5,12,3,9
+=== RUN   TestMeasureMCP/6
+    measure_test.go:148: DATA mcp,6,120,6963042
+    measure_test.go:180: DATA breaker,6,12,3,9
+=== RUN   TestMeasureMCP/7
+    measure_test.go:148: DATA mcp,7,120,6717375
+    measure_test.go:180: DATA breaker,7,12,3,9
+=== RUN   TestMeasureMCP/8
+    measure_test.go:148: DATA mcp,8,120,7090834
+    measure_test.go:180: DATA breaker,8,12,3,9
+=== RUN   TestMeasureMCP/9
+    measure_test.go:148: DATA mcp,9,120,7021958
+    measure_test.go:180: DATA breaker,9,12,3,9
+=== RUN   TestMeasureMCP/10
+    measure_test.go:148: DATA mcp,10,120,6882583
+    measure_test.go:180: DATA breaker,10,12,3,9
+=== RUN   TestMeasureMCP/11
+    measure_test.go:148: DATA mcp,11,120,6959375
+    measure_test.go:180: DATA breaker,11,12,3,9
+=== RUN   TestMeasureMCP/12
+    measure_test.go:148: DATA mcp,12,120,7025084
+    measure_test.go:180: DATA breaker,12,12,3,9
+=== RUN   TestMeasureMCP/13
+    measure_test.go:148: DATA mcp,13,120,6694459
+    measure_test.go:180: DATA breaker,13,12,3,9
+=== RUN   TestMeasureMCP/14
+    measure_test.go:148: DATA mcp,14,120,6699458
+    measure_test.go:180: DATA breaker,14,12,3,9
+=== RUN   TestMeasureMCP/15
+    measure_test.go:148: DATA mcp,15,120,6751292
+    measure_test.go:180: DATA breaker,15,12,3,9
+=== RUN   TestMeasureMCP/16
+    measure_test.go:148: DATA mcp,16,120,6986500
+    measure_test.go:180: DATA breaker,16,12,3,9
+=== RUN   TestMeasureMCP/17
+    measure_test.go:148: DATA mcp,17,120,7044750
+    measure_test.go:180: DATA breaker,17,12,3,9
+=== RUN   TestMeasureMCP/18
+    measure_test.go:148: DATA mcp,18,120,5774875
+    measure_test.go:180: DATA breaker,18,12,3,9
+=== RUN   TestMeasureMCP/19
+    measure_test.go:148: DATA mcp,19,120,6574459
+    measure_test.go:180: DATA breaker,19,12,3,9
+=== RUN   TestMeasureMCP/20
+    measure_test.go:148: DATA mcp,20,120,6666750
+    measure_test.go:180: DATA breaker,20,12,3,9
+=== RUN   TestMeasureMCP/21
+    measure_test.go:148: DATA mcp,21,120,6863000
+    measure_test.go:180: DATA breaker,21,12,3,9
+=== RUN   TestMeasureMCP/22
+    measure_test.go:148: DATA mcp,22,120,6989083
+    measure_test.go:180: DATA breaker,22,12,3,9
+=== RUN   TestMeasureMCP/23
+    measure_test.go:148: DATA mcp,23,120,6546291
+    measure_test.go:180: DATA breaker,23,12,3,9
+=== RUN   TestMeasureMCP/24
+    measure_test.go:148: DATA mcp,24,120,6902709
+    measure_test.go:180: DATA breaker,24,12,3,9
+=== RUN   TestMeasureMCP/25
+    measure_test.go:148: DATA mcp,25,120,6869875
+    measure_test.go:180: DATA breaker,25,12,3,9
+=== RUN   TestMeasureMCP/26
+    measure_test.go:148: DATA mcp,26,120,6855125
+    measure_test.go:180: DATA breaker,26,12,3,9
+=== RUN   TestMeasureMCP/27
+    measure_test.go:148: DATA mcp,27,120,6878000
+    measure_test.go:180: DATA breaker,27,12,3,9
+=== RUN   TestMeasureMCP/28
+    measure_test.go:148: DATA mcp,28,120,6850708
+    measure_test.go:180: DATA breaker,28,12,3,9
+=== RUN   TestMeasureMCP/29
+    measure_test.go:148: DATA mcp,29,120,6854875
+    measure_test.go:180: DATA breaker,29,12,3,9
+=== RUN   TestMeasureMCP/30
+    measure_test.go:148: DATA mcp,30,120,6897500
+    measure_test.go:180: DATA breaker,30,12,3,9
+--- PASS: TestMeasureMCP (0.79s)
+    --- PASS: TestMeasureMCP/1 (0.05s)
+    --- PASS: TestMeasureMCP/2 (0.02s)
+    --- PASS: TestMeasureMCP/3 (0.03s)
+    --- PASS: TestMeasureMCP/4 (0.03s)
+    --- PASS: TestMeasureMCP/5 (0.03s)
+    --- PASS: TestMeasureMCP/6 (0.03s)
+    --- PASS: TestMeasureMCP/7 (0.03s)
+    --- PASS: TestMeasureMCP/8 (0.03s)
+    --- PASS: TestMeasureMCP/9 (0.03s)
+    --- PASS: TestMeasureMCP/10 (0.03s)
+    --- PASS: TestMeasureMCP/11 (0.03s)
+    --- PASS: TestMeasureMCP/12 (0.03s)
+    --- PASS: TestMeasureMCP/13 (0.03s)
+    --- PASS: TestMeasureMCP/14 (0.03s)
+    --- PASS: TestMeasureMCP/15 (0.03s)
+    --- PASS: TestMeasureMCP/16 (0.03s)
+    --- PASS: TestMeasureMCP/17 (0.03s)
+    --- PASS: TestMeasureMCP/18 (0.02s)
+    --- PASS: TestMeasureMCP/19 (0.03s)
+    --- PASS: TestMeasureMCP/20 (0.03s)
+    --- PASS: TestMeasureMCP/21 (0.03s)
+    --- PASS: TestMeasureMCP/22 (0.03s)
+    --- PASS: TestMeasureMCP/23 (0.03s)
+    --- PASS: TestMeasureMCP/24 (0.02s)
+    --- PASS: TestMeasureMCP/25 (0.03s)
+    --- PASS: TestMeasureMCP/26 (0.03s)
+    --- PASS: TestMeasureMCP/27 (0.03s)
+    --- PASS: TestMeasureMCP/28 (0.03s)
+    --- PASS: TestMeasureMCP/29 (0.03s)
+    --- PASS: TestMeasureMCP/30 (0.03s)
+PASS
+ok  	pigo/internal/tools	1.098s
+=== RUN   TestMeasurePermissions
+    measure_test.go:65: DATA permissions,1,1,14,3
+    measure_test.go:65: DATA permissions,1,4,14,6
+    measure_test.go:65: DATA permissions,1,12,14,14
+    measure_test.go:65: DATA permissions,2,1,14,3
+    measure_test.go:65: DATA permissions,2,4,14,6
+    measure_test.go:65: DATA permissions,2,12,14,14
+    measure_test.go:65: DATA permissions,3,1,14,3
+    measure_test.go:65: DATA permissions,3,4,14,6
+    measure_test.go:65: DATA permissions,3,12,14,14
+    measure_test.go:65: DATA permissions,4,1,14,3
+    measure_test.go:65: DATA permissions,4,4,14,6
+    measure_test.go:65: DATA permissions,4,12,14,14
+    measure_test.go:65: DATA permissions,5,1,14,3
+    measure_test.go:65: DATA permissions,5,4,14,6
+    measure_test.go:65: DATA permissions,5,12,14,14
+    measure_test.go:65: DATA permissions,6,1,14,3
+    measure_test.go:65: DATA permissions,6,4,14,6
+    measure_test.go:65: DATA permissions,6,12,14,14
+    measure_test.go:65: DATA permissions,7,1,14,3
+    measure_test.go:65: DATA permissions,7,4,14,6
+    measure_test.go:65: DATA permissions,7,12,14,14
+    measure_test.go:65: DATA permissions,8,1,14,3
+    measure_test.go:65: DATA permissions,8,4,14,6
+    measure_test.go:65: DATA permissions,8,12,14,14
+    measure_test.go:65: DATA permissions,9,1,14,3
+    measure_test.go:65: DATA permissions,9,4,14,6
+    measure_test.go:65: DATA permissions,9,12,14,14
+    measure_test.go:65: DATA permissions,10,1,14,3
+    measure_test.go:65: DATA permissions,10,4,14,6
+    measure_test.go:65: DATA permissions,10,12,14,14
+    measure_test.go:65: DATA permissions,11,1,14,3
+    measure_test.go:65: DATA permissions,11,4,14,6
+    measure_test.go:65: DATA permissions,11,12,14,14
+    measure_test.go:65: DATA permissions,12,1,14,3
+    measure_test.go:65: DATA permissions,12,4,14,6
+    measure_test.go:65: DATA permissions,12,12,14,14
+    measure_test.go:65: DATA permissions,13,1,14,3
+    measure_test.go:65: DATA permissions,13,4,14,6
+    measure_test.go:65: DATA permissions,13,12,14,14
+    measure_test.go:65: DATA permissions,14,1,14,3
+    measure_test.go:65: DATA permissions,14,4,14,6
+    measure_test.go:65: DATA permissions,14,12,14,14
+    measure_test.go:65: DATA permissions,15,1,14,3
+    measure_test.go:65: DATA permissions,15,4,14,6
+    measure_test.go:65: DATA permissions,15,12,14,14
+    measure_test.go:65: DATA permissions,16,1,14,3
+    measure_test.go:65: DATA permissions,16,4,14,6
+    measure_test.go:65: DATA permissions,16,12,14,14
+    measure_test.go:65: DATA permissions,17,1,14,3
+    measure_test.go:65: DATA permissions,17,4,14,6
+    measure_test.go:65: DATA permissions,17,12,14,14
+    measure_test.go:65: DATA permissions,18,1,14,3
+    measure_test.go:65: DATA permissions,18,4,14,6
+    measure_test.go:65: DATA permissions,18,12,14,14
+    measure_test.go:65: DATA permissions,19,1,14,3
+    measure_test.go:65: DATA permissions,19,4,14,6
+    measure_test.go:65: DATA permissions,19,12,14,14
+    measure_test.go:65: DATA permissions,20,1,14,3
+    measure_test.go:65: DATA permissions,20,4,14,6
+    measure_test.go:65: DATA permissions,20,12,14,14
+    measure_test.go:65: DATA permissions,21,1,14,3
+    measure_test.go:65: DATA permissions,21,4,14,6
+    measure_test.go:65: DATA permissions,21,12,14,14
+    measure_test.go:65: DATA permissions,22,1,14,3
+    measure_test.go:65: DATA permissions,22,4,14,6
+    measure_test.go:65: DATA permissions,22,12,14,14
+    measure_test.go:65: DATA permissions,23,1,14,3
+    measure_test.go:65: DATA permissions,23,4,14,6
+    measure_test.go:65: DATA permissions,23,12,14,14
+    measure_test.go:65: DATA permissions,24,1,14,3
+    measure_test.go:65: DATA permissions,24,4,14,6
+    measure_test.go:65: DATA permissions,24,12,14,14
+    measure_test.go:65: DATA permissions,25,1,14,3
+    measure_test.go:65: DATA permissions,25,4,14,6
+    measure_test.go:65: DATA permissions,25,12,14,14
+    measure_test.go:65: DATA permissions,26,1,14,3
+    measure_test.go:65: DATA permissions,26,4,14,6
+    measure_test.go:65: DATA permissions,26,12,14,14
+    measure_test.go:65: DATA permissions,27,1,14,3
+    measure_test.go:65: DATA permissions,27,4,14,6
+    measure_test.go:65: DATA permissions,27,12,14,14
+    measure_test.go:65: DATA permissions,28,1,14,3
+    measure_test.go:65: DATA permissions,28,4,14,6
+    measure_test.go:65: DATA permissions,28,12,14,14
+    measure_test.go:65: DATA permissions,29,1,14,3
+    measure_test.go:65: DATA permissions,29,4,14,6
+    measure_test.go:65: DATA permissions,29,12,14,14
+    measure_test.go:65: DATA permissions,30,1,14,3
+    measure_test.go:65: DATA permissions,30,4,14,6
+    measure_test.go:65: DATA permissions,30,12,14,14
+--- PASS: TestMeasurePermissions (14.24s)
+PASS
+ok  	pigo/cmd/pigo	14.526s
