@@ -339,7 +339,44 @@ func (a *Agent) requestView(messages []deepseek.Message, input *deepseek.Message
 		}
 		view = contextWithInput(view, e.reference)
 	}
-	return contextWithInput(view, input)
+	view = contextWithInput(view, input)
+	// Use the same projection for initial requests and every checkpoint candidate.
+	// Raw audit history remains available to summary generation and recovery.
+	micro := false
+	if a.Compaction.Auto {
+		total := 0
+		for _, m := range view {
+			if m.Role == "tool" {
+				total += len(m.Content)
+			}
+		}
+		micro = total >= min(128<<10, a.Compaction.TriggerBytes/2)
+	}
+	projectResults(view, micro)
+	return view
+}
+
+const maxCompactFailures = 3
+
+func (a *Agent) canCompact() bool {
+	return a.Compaction.Auto && a.compactFailures < maxCompactFailures && len(a.Store.Pending()) == 0
+}
+
+// Automatic and reactive summaries share one circuit per live Agent. Manual
+// /compact bypasses it. Don't count cancellation or durable storage failures.
+func (a *Agent) autoCompact(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition, target int, extras ...requestExtras) ([]deepseek.Message, error) {
+	view, err := a.compact(ctx, input, defs, target, extras...)
+	if err == nil {
+		if view != nil {
+			a.compactFailures = 0
+		}
+	} else if ctx.Err() == nil && !errors.Is(err, ErrSessionPersistence) && !errors.Is(err, context.Canceled) {
+		a.compactFailures++
+		if a.compactFailures == maxCompactFailures && a.CompactionEvent != nil {
+			a.CompactionEvent(CompactionEvent{State: "circuit_open"})
+		}
+	}
+	return view, err
 }
 
 // prepareContext attempts automatic compaction at most once for this view.
