@@ -155,7 +155,7 @@ func (r *Registry) ApplyPendingOperations(ctx context.Context) error {
 		if err := r.Validate(call); err != nil {
 			return err
 		}
-		if result := r.Execute(ctx, call); strings.Contains(result, `"error"`) {
+		if result := r.Execute(ctx, call); Inspect(result).Failed() {
 			return errors.New("pending operation failed")
 		}
 	}
@@ -338,7 +338,7 @@ func parse(name, raw string) (args, error) {
 		return a, errors.New("unknown tool")
 	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &fields); err != nil || fields == nil {
+	if config.StrictJSON([]byte(raw)) != nil || json.Unmarshal([]byte(raw), &fields) != nil || fields == nil {
 		return a, errors.New("arguments must be object")
 	}
 	for k, v := range fields {
@@ -697,7 +697,7 @@ func (r *Registry) edit(a args) (any, error) {
 		return nil, err
 	}
 	if strings.Count(string(b), *a.Old) != 1 {
-		return nil, errors.New("old_text must match exactly once")
+		return nil, errEditMatch
 	}
 	next := strings.Replace(string(b), *a.Old, *a.New, 1)
 	if len(next) > MaxFile {

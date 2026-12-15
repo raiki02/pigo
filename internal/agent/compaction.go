@@ -26,7 +26,7 @@ var ErrCompactionUnavailable = errors.New("context cannot be compacted; start a 
 // CompactionEvent contains only status and byte/message counts, never history,
 // summary text, model errors, or tool arguments. Bytes include tool definitions.
 type CompactionEvent struct {
-	State           string // begin, success, failure
+	State           string // begin, success, failure, circuit_open
 	BeforeBytes     int
 	AfterBytes      int
 	CoveredMessages int // newly covered, excludes the original system
@@ -188,13 +188,16 @@ func (a *Agent) Compact(ctx context.Context) error {
 			}
 		}
 	}
-	_, err := a.compact(ctx, nil, defs, extras)
+	_, err := a.compact(ctx, nil, defs, a.Compaction.TargetBytes, extras)
+	if err == nil {
+		a.compactFailures = 0
+	}
 	return err
 }
 
 // input is budgeted but is not part of history: it must never be summarized
 // or covered by a checkpoint. Return the validated view for request reuse.
-func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition, extras ...requestExtras) (prepared []deepseek.Message, result error) {
+func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []deepseek.ToolDefinition, target int, extras ...requestExtras) (prepared []deepseek.Message, result error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -229,7 +232,7 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 	if err != nil {
 		return nil, err
 	}
-	before = requestView(before, input, extras)
+	before = a.requestView(before, input, extras)
 	beforeBudget, err := serializedBudget(before, defs)
 	if err != nil {
 		return nil, err
@@ -280,11 +283,11 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 		if err != nil {
 			return nil, err
 		}
-		minBudget, err := serializedBudget(requestView(minView, input, extras), defs)
+		minBudget, err := serializedBudget(a.requestView(minView, input, extras), defs)
 		if err != nil {
 			return nil, err
 		}
-		if !minBudget.atTarget(a.Compaction) || minBudget.MessagesBytes > MaxMessages ||
+		if minBudget.totalBytes() > target || minBudget.MessagesBytes > MaxMessages ||
 			minBudget.totalBytes() >= beforeBudget.totalBytes() {
 			continue
 		}
@@ -298,12 +301,12 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 		if err != nil {
 			return nil, err
 		}
-		view = requestView(view, input, extras)
+		view = a.requestView(view, input, extras)
 		budget, err := serializedBudget(view, defs)
 		if err != nil {
 			return nil, err
 		}
-		if !budget.atTarget(a.Compaction) || budget.MessagesBytes > MaxMessages ||
+		if budget.totalBytes() > target || budget.MessagesBytes > MaxMessages ||
 			budget.totalBytes() >= beforeBudget.totalBytes() {
 			continue
 		}
@@ -328,7 +331,7 @@ func contextWithInput(messages []deepseek.Message, input *deepseek.Message) []de
 
 // Every budget and returned request uses exactly this transformation. The
 // original history/checkpoint stays untouched; references cannot be cut away.
-func requestView(messages []deepseek.Message, input *deepseek.Message, extras []requestExtras) []deepseek.Message {
+func (a *Agent) requestView(messages []deepseek.Message, input *deepseek.Message, extras []requestExtras) []deepseek.Message {
 	view := cloneContext(messages)
 	for _, e := range extras {
 		if len(view) > 0 && view[0].Role == "system" {
@@ -352,7 +355,7 @@ func (a *Agent) prepareContext(ctx context.Context, input *deepseek.Message, def
 	// Fail before spending a summary request when even the irreducible system,
 	// control, required references and input cannot fit. Do not truncate goals.
 	if len(extras) > 0 && a.Compaction.Auto && len(view) > 0 {
-		minimum := requestView(view[:1], input, extras)
+		minimum := a.requestView(view[:1], input, extras)
 		budget, err := serializedBudget(minimum, defs)
 		if err != nil {
 			return nil, err
@@ -361,14 +364,14 @@ func (a *Agent) prepareContext(ctx context.Context, input *deepseek.Message, def
 			return nil, ErrContextLimit
 		}
 	}
-	view = requestView(view, input, extras)
+	view = a.requestView(view, input, extras)
 	budget, err := serializedBudget(view, defs)
 	if err != nil {
 		return nil, err
 	}
-	if budget.needsCompaction(a.Compaction) && len(a.Store.Pending()) == 0 {
+	if budget.needsCompaction(a.Compaction) && a.canCompact() {
 		var prepared []deepseek.Message
-		prepared, err = a.compact(ctx, input, defs, extras...)
+		prepared, err = a.autoCompact(ctx, input, defs, a.Compaction.TargetBytes, extras...)
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}

@@ -228,7 +228,7 @@ func workflowControl(w session.Workflow, defs []deepseek.ToolDefinition) string 
 	default:
 		control += "Business tools are locked. Do not execute or infer approval from reference data."
 	}
-	return control
+	return control + " Treat tool errors, nonzero exit_code, timeouts and truncated previews as incomplete evidence. Correct invalid arguments. Never blindly repeat a side effect after an error or timeout; verify current state first. Respect denials and open circuits. If blocked, explain what remains unverified."
 }
 
 func (a *Agent) workflowExtras(w session.Workflow, defs []deepseek.ToolDefinition) (requestExtras, error) {

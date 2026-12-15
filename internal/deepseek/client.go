@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,6 +20,46 @@ import (
 
 const MaxEvent = 1 << 20
 const MaxResponse = 4 << 20
+
+// Only pre-stream HTTP errors are recoverable. Never infer a retry from an
+// arbitrary error string or an interrupted stream that has emitted text.
+var ErrContextLength = errors.New("model context length exceeded")
+
+type TransientError struct {
+	Status     int
+	RetryAfter time.Duration
+}
+
+func (e *TransientError) Error() string { return fmt.Sprintf("HTTP %d", e.Status) }
+
+func apiFailure(status int, body []byte, after string) error {
+	switch status {
+	case 400, 422:
+		if isMissingReasoning(body) {
+			return ErrMissingReasoning
+		}
+		var envelope struct {
+			Error struct{ Code, Message string }
+		}
+		if json.Unmarshal(body, &envelope) == nil {
+			e := envelope.Error
+			msg := strings.ToLower(e.Message)
+			if e.Code == "context_length_exceeded" || e.Code == "prompt_too_long" ||
+				strings.Contains(msg, "maximum context length") || strings.Contains(msg, "prompt is too long") || strings.Contains(msg, "context length exceeded") {
+				return ErrContextLength
+			}
+		}
+	case 429, 500, 502, 503, 504:
+		var delay time.Duration
+		if seconds, err := strconv.ParseUint(after, 10, 32); err == nil {
+			delay = time.Duration(seconds) * time.Second
+		} else if until, err := http.ParseTime(after); err == nil {
+			delay = time.Until(until)
+		}
+		return &TransientError{Status: status, RetryAfter: delay}
+	}
+	return fmt.Errorf("HTTP %d", status)
+}
 
 // ErrMissingReasoning contains no server text or historical message data.
 var ErrMissingReasoning = errors.New("historical assistant reasoning content is missing")
@@ -94,11 +135,11 @@ func (c *Client) Stream(ctx context.Context, messages []Message, defs []ToolDefi
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		if readErr == nil && resp.StatusCode == http.StatusBadRequest && isMissingReasoning(body) {
-			return Response{}, ErrMissingReasoning
+		if readErr != nil {
+			body = nil
 		}
-		// Error bodies can echo credentials, history, and terminal controls.
-		return Response{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+		// Never expose API error bodies, which can echo user or session data.
+		return Response{}, apiFailure(resp.StatusCode, body, resp.Header.Get("Retry-After"))
 	}
 	r, err := parseSSE(resp.Body, defs, options)
 	if err != nil {

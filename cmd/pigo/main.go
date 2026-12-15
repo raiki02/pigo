@@ -277,6 +277,10 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			a.Reasoning, a.ReasoningEnd = thinkingCallbacks(errout)
 		}
 		a.CompactionEvent = func(event agent.CompactionEvent) {
+			if event.State == "circuit_open" {
+				fmt.Fprintln(errout, "[compact circuit_open] automatic summaries paused after 3 failures; use /compact to recover")
+				return
+			}
 			compactionStarted = true
 			if event.State == "failure" {
 				compactionFailed = true
@@ -298,8 +302,8 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			}
 			if result == "" {
 				fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
-			} else if strings.Contains(result, `"error"`) {
-				fmt.Fprintf(errout, "[tool %s result] %s\n", call.Function.Name, result)
+			} else if o := tools.Inspect(result); o.Failed() {
+				fmt.Fprintf(errout, "[tool %s failed] error=%s status=%s exit=%d timeout=%t\n", call.Function.Name, boundedTerminalString(o.Error), boundedTerminalString(o.Status), o.ExitCode, o.TimedOut)
 			}
 		}
 		return a, nil
@@ -612,11 +616,21 @@ func boundedTerminalString(text string) string {
 
 func mcpResultCategory(raw string) string {
 	var result struct {
-		IsError bool   `json:"isError"`
-		Error   string `json:"error"`
+		tools.Outcome
+		Code string `json:"code"`
 	}
 	if len(raw) > mcp.MaxResultJSONBytes || json.Unmarshal([]byte(raw), &result) != nil {
 		return "invalid_result"
+	}
+	// Local preflight and circuit failures never reached the remote service.
+	switch result.Code {
+	case "denied":
+		return "permission_denied"
+	case "invalid_call", "batch_rejected", "circuit_open":
+		return result.Code
+	}
+	if result.Status == "denied" {
+		return "permission_denied"
 	}
 	switch result.Error {
 	case "invalid_call", "call_failed", "invalid_result", "unsupported_content", "remote_tool_error":
@@ -743,8 +757,10 @@ func turnStopReason(err error) string {
 }
 
 const compactionHelp = `/compact summarizes completed history without tool approval (even without -yes or with -auto-compact=false); summary requests incur additional model API costs.
--auto-compact=true: automatically compact before requests, including -prompt; false disables only automatic compaction.
+-auto-compact=true: automatically compact before requests, including -prompt; false disables micro and automatic/reactive summaries, not the 192 KiB tool text budget.
 -compact-trigger 786432: trigger bytes; -compact-target 524288: target bytes.
+Normal model requests retry transient HTTP errors up to twice within -max-steps. Context rejection allows one smaller retry per turn.
+Three automatic summary failures pause automatic summaries until successful /compact or session reload.
 Budgets count messages JSON plus tools JSON, not tokens or the full HTTP request; require 0 < target < trigger < 1048576.`
 
 // Do not print model error text: summary failures can contain sensitive history

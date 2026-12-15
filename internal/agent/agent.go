@@ -52,6 +52,7 @@ type Agent struct {
 	CompactionEvent func(CompactionEvent)
 	TurnStoppedHook TurnStoppedHook // optional trusted Go callback; nil by default
 	mode            session.Mode
+	compactFailures int
 }
 
 func New(model Model, registry *tools.Registry, store *session.Store, maxSteps int, options ...CompactionOptions) (*Agent, error) {
@@ -254,6 +255,9 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 	if steps <= 0 {
 		steps = 20
 	}
+	var breakers tools.Breakers
+	var retries int
+	reactiveUsed := false
 	for step := 0; step < steps; step++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -272,32 +276,39 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 			return canceled
 		}
 		if err != nil {
-			return err
+			if step+1 >= steps {
+				return err
+			}
+			var temporary *deepseek.TransientError
+			switch {
+			case errors.As(err, &temporary) && retries < 2:
+				if err := waitForRetry(ctx, temporary, retries); err != nil {
+					return err
+				}
+				retries++
+				prepared = messages
+				continue
+			case errors.Is(err, deepseek.ErrContextLength) && !reactiveUsed && a.canCompact():
+				reactiveUsed = true
+				prepared, err = a.reactiveContext(ctx, w, messages, defs)
+				if err != nil {
+					return err
+				}
+				continue
+			default:
+				return err
+			}
 		}
+		retries = 0
 		if err = deepseek.ValidateResponse(response, defs); err != nil {
 			return err
 		}
 		if response.Message.ToolCallID != "" {
 			return errors.New("assistant response has tool_call_id")
 		}
-		proposal := false
-		// Preflight the whole response, including control exclusivity, before
-		// persisting any assistant or executing even a read in this batch.
-		for _, c := range response.Message.ToolCalls {
-			if c.Function.Name == "propose_plan" {
-				if len(response.Message.ToolCalls) != 1 {
-					return errors.New("propose_plan must be the only tool call")
-				}
-				if _, err = session.ParsePlanArguments(c.Function.Arguments); err != nil {
-					return err
-				}
-				proposal = true
-				continue
-			}
-			if err = a.Tools.Validate(c); err != nil {
-				return fmt.Errorf("invalid tool batch: %w", err)
-			}
-		}
+		// Only well-framed calls can be persisted. A semantic failure rejects
+		// the whole batch but returns one correction per ID for the next turn.
+		proposal, rejected := a.preflight(response.Message.ToolCalls)
 		if response.FinishReason == "stop" && w.Phase == session.PhasePlanning &&
 			(!utf8.ValidString(response.Message.Content) || strings.TrimSpace(response.Message.Content) == "") {
 			return errors.New("planning stop requires a nonempty UTF-8 plan")
@@ -349,16 +360,18 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 		}
 		// Finish the entire persisted batch before evaluating context growth.
 		// Cancellation still gets paired explicit results; disk failure stops.
-		for _, c := range response.Message.ToolCalls {
+		for i, c := range response.Message.ToolCalls {
 			var result string
 			if ctx.Err() != nil {
 				a.Tools.SetBusinessAllowed(false)
 				result = tools.ErrorResult(errors.New("canceled: tool not executed"))
+			} else if rejected != nil {
+				result = rejected[i]
 			} else {
 				if a.ToolEvent != nil {
 					a.ToolEvent(c, "")
 				}
-				result = a.Tools.Execute(ctx, c)
+				result = breakers.Run(ctx, a.Tools, c)
 				if ctx.Err() != nil {
 					a.Tools.SetBusinessAllowed(false)
 				}
