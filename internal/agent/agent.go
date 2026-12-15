@@ -51,6 +51,7 @@ type Agent struct {
 	Compaction      CompactionOptions
 	CompactionEvent func(CompactionEvent)
 	TurnStoppedHook TurnStoppedHook // optional trusted Go callback; nil by default
+	Subagents       *Dispatcher
 	mode            session.Mode
 	compactFailures int
 }

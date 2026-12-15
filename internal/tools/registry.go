@@ -39,6 +39,13 @@ func builtinCapability(name string) mcp.ToolCapability {
 
 type Authorize func(context.Context, deepseek.ToolCall) bool
 
+// Dispatcher is an in-process control handler. Validate must remain purely local.
+// Dispatch waits for all children; neither method grants business authorization.
+type Dispatcher interface {
+	Validate(string) error
+	Dispatch(context.Context, string) string
+}
+
 // RemoteClient exposes a completed service discovery snapshot.
 // Initialized and Definitions expose a completed discovery snapshot; Validate
 // must be purely local. *mcp.Client implements this interface.
@@ -89,6 +96,8 @@ type Registry struct {
 	remoteTools     map[string]remoteRoute
 	remoteVersion   uint64
 	pending         []PendingOperation
+	allow           map[string]bool // nil for a full Registry; non-nil for an immutable subset
+	dispatch        Dispatcher
 }
 type args struct {
 	Path    *string `json:"path,omitempty"`
@@ -121,6 +130,60 @@ func New(workdir string, timeout time.Duration, auth Authorize) (*Registry, erro
 		return nil, errors.New("bash timeout exceeds 300s")
 	}
 	return &Registry{Workdir: p, BashTimeout: timeout, Authorize: auth}, nil
+}
+
+// SubRegistry derives an independently gated view of the current tool snapshot.
+// The caller serializes derivation with parent registration. Clients are borrowed;
+// a child must not close them. Definitions, routes and capability slices are copied.
+func (r *Registry) SubRegistry(allow []string) (*Registry, error) {
+	if len(allow) == 0 {
+		return nil, errors.New("subagent tool allowlist is empty")
+	}
+	known := map[string]deepseek.ToolDefinition{}
+	for _, def := range r.Definitions() {
+		known[def.Function.Name] = def
+	}
+	out := &Registry{
+		Workdir: r.Workdir, BashTimeout: r.BashTimeout, Authorize: r.Authorize,
+		sessionPath: r.sessionPath, sessionInfo: r.sessionInfo,
+		permissions: r.permissions, confirm: r.confirm,
+		remoteVersion: r.remoteVersion, allow: map[string]bool{}, remoteTools: map[string]remoteRoute{},
+	}
+	for _, name := range allow {
+		def, exists := known[name]
+		if !exists || out.allow[name] || name == "dispatch_subagents" || name == "propose_plan" {
+			return nil, errors.New("invalid subagent tool allowlist")
+		}
+		out.allow[name] = true
+		if route, remote := r.remoteTools[name]; remote {
+			route.capability.Reasons = append([]string(nil), route.capability.Reasons...)
+			out.remoteTools[name] = route
+			def.Function.Parameters = append(json.RawMessage(nil), def.Function.Parameters...)
+			out.remoteDefs = append(out.remoteDefs, def)
+		}
+	}
+	sort.Slice(out.remoteDefs, func(i, j int) bool {
+		return out.remoteDefs[i].Function.Name < out.remoteDefs[j].Function.Name
+	})
+	return out, nil
+}
+
+// SetDispatch is trusted initialization, serialized with parent turns.
+func (r *Registry) SetDispatch(dispatch Dispatcher) error {
+	if r.allow != nil {
+		return errors.New("subagent cannot configure delegation")
+	}
+	r.dispatch = dispatch
+	return nil
+}
+
+func (r *Registry) DelegationEnabled() bool { return r.allow == nil && r.dispatch != nil }
+
+func (r *Registry) checkToolAllowed(name string) error {
+	if r.allow != nil && !r.allow[name] {
+		return errors.New("tool is outside subagent allowlist")
+	}
+	return nil
 }
 
 // SetBusinessAllowed controls the workflow gate independently of Authorize.
@@ -173,6 +236,9 @@ func (r *Registry) capture(name, arguments string, capability mcp.ToolCapability
 // A failure removes the previous registration and never exposes partial tools.
 // Like execution and gate changes, callers must serialize registration.
 func (r *Registry) SetRemote(clients ...RemoteClient) error {
+	if r.allow != nil {
+		return errors.New("subagent tool snapshot cannot be replaced")
+	}
 	r.remoteDefs, r.remoteTools = nil, nil
 	r.remoteVersion++
 	identities := map[string]remoteRoute{}
@@ -218,13 +284,14 @@ func (r *Registry) SetRemote(clients ...RemoteClient) error {
 			return errors.New("MCP: invalid or unavailable service snapshot")
 		}
 	}
-	// Reserve all builtins and the workflow's propose_plan tool.
-	if len(snapshot)+len(Definitions())+1 > 128 {
+	// Reserve builtins plus both parent workflow control tools.
+	if len(snapshot)+len(Definitions())+2 > 128 {
 		return errors.New("MCP: total tools exceed 128")
 	}
 	all := append(Definitions(), snapshot...)
+	all = append(all, DelegateDefinition())
 	encoded, err := json.Marshal(all)
-	// Reserve enough for the fixed workflow definition as well.
+	// Reserve enough for the fixed propose_plan definition as well.
 	if err != nil || len(encoded)+1024 > 256<<10 {
 		return errors.New("MCP: total definitions exceed 256 KiB")
 	}
@@ -249,6 +316,9 @@ func (r *Registry) PlanningDefinitions() []deepseek.ToolDefinition {
 }
 
 func (r *Registry) Capability(name string) (mcp.ToolCapability, bool) {
+	if r.checkToolAllowed(name) != nil {
+		return mcp.CapabilityUnknown, false
+	}
 	if capability := builtinCapability(name); capability != mcp.CapabilityUnknown {
 		return capability, true
 	}
@@ -260,7 +330,12 @@ func (r *Registry) Capability(name string) (mcp.ToolCapability, bool) {
 }
 
 func (r *Registry) Definitions() []deepseek.ToolDefinition {
-	defs := Definitions()
+	var defs []deepseek.ToolDefinition
+	for _, def := range Definitions() {
+		if r.checkToolAllowed(def.Function.Name) == nil {
+			defs = append(defs, def)
+		}
+	}
 	for _, def := range r.remoteDefs {
 		def.Function.Parameters = append(json.RawMessage(nil), def.Function.Parameters...)
 		defs = append(defs, def)
@@ -269,6 +344,9 @@ func (r *Registry) Definitions() []deepseek.ToolDefinition {
 }
 
 func (r *Registry) checkBusinessAllowed(name string) error {
+	if err := r.checkToolAllowed(name); err != nil {
+		return err
+	}
 	if r.planningAllowed {
 		if _, known := r.Capability(name); known {
 			return nil
@@ -377,6 +455,21 @@ func parse(name, raw string) (args, error) {
 	return a, nil
 }
 func (r *Registry) Validate(c deepseek.ToolCall) error {
+	if err := r.checkToolAllowed(c.Function.Name); err != nil {
+		return err
+	}
+	if c.Function.Name == "dispatch_subagents" {
+		if !r.DelegationEnabled() {
+			return errors.New("subagent dispatch is unavailable")
+		}
+		if err := r.checkBusinessAllowed(c.Function.Name); err != nil {
+			return err
+		}
+		if _, err := ParseDelegateArguments(c.Function.Arguments); err != nil {
+			return err
+		}
+		return r.dispatch.Validate(c.Function.Arguments)
+	}
 	if route, remote := r.remoteTools[c.Function.Name]; remote {
 		if err := route.client.Validate(c.Function.Name, c.Function.Arguments); err != nil {
 			return errors.New("MCP: invalid or unavailable tool arguments")

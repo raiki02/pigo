@@ -23,6 +23,7 @@ type Config struct {
 	MCPServers                               []MCPServer `json:"-"`
 	Yes                                      bool
 	MaxSteps                                 int
+	MaxSubagents, SubagentMaxSteps           int
 	AutoCompact                              bool
 	CompactTrigger, CompactTarget            int
 	RequestTimeout, BashTimeout              time.Duration
@@ -50,6 +51,8 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	f.StringVar(&c.BaseURL, "base-url", env("DEEPSEEK_BASE_URL", "https://api.deepseek.com"), "API base URL")
 	f.BoolVar(&c.Yes, "yes", false, "authorize side effects")
 	f.IntVar(&c.MaxSteps, "max-steps", 20, "requests per turn")
+	f.IntVar(&c.MaxSubagents, "max-subagents", 4, "maximum agents per delegation (1..8)")
+	f.IntVar(&c.SubagentMaxSteps, "subagent-max-steps", 10, "model requests per child (1..50)")
 	f.BoolVar(&c.AutoCompact, "auto-compact", true, "automatically compact context before requests")
 	f.IntVar(&c.CompactTrigger, "compact-trigger", 786432, "compaction trigger bytes (messages JSON plus tools JSON)")
 	f.IntVar(&c.CompactTarget, "compact-target", 524288, "compaction target bytes (messages JSON plus tools JSON)")
@@ -74,6 +77,8 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	if c.MaxSteps <= 0 || c.RequestTimeout <= 0 || c.BashTimeout <= 0 || c.BashTimeout > 300*time.Second {
 		return c, errors.New("invalid limits or timeout (bash maximum 300s)")
 	}
+	if c.MaxSubagents < 1 || c.MaxSubagents > 8 || c.SubagentMaxSteps < 1 || c.SubagentMaxSteps > 50 {
+		return c, errors.New("subagent limits require max-subagents 1..8 and subagent-max-steps 1..50")
 	if c.CompactTarget <= 0 || c.CompactTarget >= c.CompactTrigger || c.CompactTrigger >= 1048576 {
 		return c, errors.New("compaction budgets require 0 < target < trigger < 1048576 bytes")
 	}

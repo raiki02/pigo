@@ -143,9 +143,12 @@ type MCPLifecycle interface {
 func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, getenv func(string) string, signals <-chan os.Signal, factory func(config.MCPServer) MCPLifecycle) int {
 	c, err := config.Parse(args, getenv)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME -thinking enabled|disabled -show-thinking=true -base-url URL -yes -max-steps N -request-timeout 120s -bash-timeout 60s")
+		_, _ = fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME "+
+			"-thinking enabled|disabled -show-thinking=true -base-url URL -yes -max-steps N "+
+			"-max-subagents 4 -subagent-max-steps 10 -request-timeout 120s -bash-timeout 60s")
 		fmt.Fprintln(out, "-thinking defaults to DEEPSEEK_THINKING or enabled; -show-thinking=false hides stderr reasoning only, not persistence or API forwarding. Summary requests use thinking disabled.")
 		fmt.Fprintln(out, workflowHelp)
+		_, _ = fmt.Fprintln(out, subagentHelp)
 		fmt.Fprintln(out, compactionHelp)
 		fmt.Fprintln(out, navigationHelp)
 		fmt.Fprintln(out, mcpHelp)
@@ -272,6 +275,18 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			return nil, err
 		}
 		a.Thinking = c.Thinking
+		a.Subagents = &agent.Dispatcher{
+			Model: client, Parent: registry, MaxSteps: c.SubagentMaxSteps,
+			MaxParallel: c.MaxSubagents, Thinking: c.Thinking,
+			Event: func(event agent.SubagentEvent) {
+				displayMu.Lock()
+				defer displayMu.Unlock()
+				_, _ = fmt.Fprintf(errout, "[subagent %s] %s (%s)\n", event.State, boundedTerminalString(event.Name), event.Role)
+			},
+		}
+		if err := registry.SetDispatch(a.Subagents); err != nil {
+			return nil, err
+		}
 		a.Text = func(s string) { fmt.Fprint(out, terminalPlanText(s)) }
 		if c.ShowThinking && c.Thinking == "enabled" {
 			a.Reasoning, a.ReasoningEnd = thinkingCallbacks(errout)
@@ -292,6 +307,19 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			}
 		}
 		a.ToolEvent = func(call deepseek.ToolCall, result string) {
+			if call.Function.Name == "dispatch_subagents" {
+				if result == "" {
+					_, _ = fmt.Fprintln(errout, "\n[tool dispatch_subagents] child model requests incur additional API costs")
+				} else {
+					var failure struct {
+						Error string `json:"error"`
+					}
+					if json.Unmarshal([]byte(result), &failure) != nil || failure.Error != "" {
+						fmt.Fprintln(errout, "[tool dispatch_subagents result] delegation_failed")
+					}
+				}
+				return
+			}
 			if _, remote := registry.RemoteTool(call.Function.Name); remote {
 				if result == "" {
 					fmt.Fprintf(errout, "\n[tool %s]\n", call.Function.Name)
@@ -513,6 +541,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		case "/help":
 			fmt.Fprintln(out, "Enter a coding task. /exit quits; /help shows help. write/edit/bash require approval unless -yes. Bash is not a sandbox.")
 			fmt.Fprintln(out, workflowHelp)
+			_, _ = fmt.Fprintln(out, subagentHelp)
 			fmt.Fprintln(out, compactionHelp)
 			fmt.Fprintln(out, mcpHelp)
 			fmt.Fprintln(out, navigationHelp)
@@ -733,6 +762,13 @@ func terminalPlanText(text string) string {
 	}
 	return safe.String()
 }
+
+const subagentHelp = `Subagents: the main agent may dispatch independent tasks concurrently and waits for all reports before continuing.
+-max-subagents 4 (1..8) limits each batch; -subagent-max-steps 10 (1..50) limits requests per child.
+Children have independent memory history and role-specific tools; no recursive delegation, plan approval or child compaction.
+Child model requests incur extra API costs. Delegation does not authorize writes/bash/MCP; -yes skips ordinary confirmation only.
+Child intermediate history is not saved, but prompts and final reports remain in the main session. Cancellation does not undo side effects.
+Status goes to stderr, not stdout; children share the workspace and MCP sessions, not an OS sandbox.`
 
 const workflowHelp = `-mode auto|plan|execute selects the preference for new tasks (default auto), not tool authorization.
 auto handles tasks directly or pauses via propose_plan; it does not guarantee a plan before modifications or roll back prior side effects.
