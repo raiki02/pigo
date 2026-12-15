@@ -88,6 +88,8 @@ type Registry struct {
 	Workdir         string
 	BashTimeout     time.Duration
 	Authorize       Authorize
+	permissions     config.Permissions
+	confirm         Confirm
 	sessionPath     string
 	sessionInfo     os.FileInfo
 	businessAllowed bool
@@ -199,6 +201,8 @@ func (r *Registry) SetPlanningAllowed(allowed bool) {
 	r.planningAllowed = allowed
 	r.businessAllowed = false
 }
+
+func (r *Registry) DiscardPendingOperations() { r.pending = nil }
 
 func (r *Registry) PendingOperations() []PendingOperation {
 	return append([]PendingOperation(nil), r.pending...)
@@ -495,62 +499,83 @@ func planningDenied(capability mcp.ToolCapability) string {
 }
 
 func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
-	if route, remote := r.remoteTools[c.Function.Name]; remote {
-		if r.planningAllowed {
-			switch route.capability.Capability {
-			case mcp.CapabilityRead:
-				return r.executeRemote(ctx, c)
-			case mcp.CapabilityEdit:
-				return r.capture(c.Function.Name, c.Function.Arguments, route.capability.Capability, route.capability.Fingerprint)
-			default:
-				return planningDenied(route.capability.Capability)
-			}
+	name := c.Function.Name
+	if err := r.checkBusinessAllowed(name); err != nil {
+		return ErrorResult(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return ErrorResult(err)
+	}
+	if name == "dispatch_subagents" {
+		if err := r.Validate(c); err != nil {
+			return ErrorResult(err)
 		}
+		if rejection := r.checkPermission(ctx, c, permissionTarget{tool: name}, false); rejection != "" {
+			return rejection
+		}
+		if err := ctx.Err(); err != nil {
+			return ErrorResult(err)
+		}
+		if !r.businessAllowed {
+			return ErrorResult(ErrBusinessLocked)
+		}
+		return r.dispatch.Dispatch(ctx, c.Function.Arguments)
+	}
+	if _, remote := r.remoteTools[name]; remote {
 		return r.executeRemote(ctx, c)
 	}
-	a, err := parse(c.Function.Name, c.Function.Arguments)
+	a, err := parse(name, c.Function.Arguments)
 	if err != nil {
 		return ErrorResult(err)
 	}
-	if r.planningAllowed {
-		switch builtinCapability(c.Function.Name) {
-		case mcp.CapabilityRead:
-		case mcp.CapabilityEdit:
-			return r.capture(c.Function.Name, c.Function.Arguments, mcp.CapabilityEdit, "builtin-"+c.Function.Name)
-		case mcp.CapabilityExecute:
-			return planningDenied(mcp.CapabilityExecute)
+	if r.planningAllowed && name == "bash" {
+		return planningDenied(mcp.CapabilityExecute)
+	}
+	staging := r.planningAllowed && builtinCapability(name) == mcp.CapabilityEdit
+	// Reads retry the whole operation under one budget. Never prompt twice or
+	// reuse the decision if the resolved target changes between attempts.
+	var target permissionTarget
+	run := func() (any, error) {
+		if target.tool == "" {
+			resolved, err := r.localTarget(name, a)
+			if err != nil {
+				return nil, err
+			}
+			if rejection := r.checkPermission(ctx, c, resolved, staging); rejection != "" {
+				return json.RawMessage(rejection), nil
+			}
+			target = resolved
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if staging {
+			return json.RawMessage(r.capture(name, c.Function.Arguments, mcp.CapabilityEdit, "builtin-"+name)), nil
+		}
+		if name != "read" && !r.businessAllowed {
+			return nil, ErrBusinessLocked
+		}
+		switch name {
+		case "read":
+			return r.read(ctx, a, target)
+		case "write":
+			return r.write(a, target)
+		case "edit":
+			return r.edit(a, target)
+		case "bash":
+			return r.bash(ctx, a)
 		default:
-			return planningDenied(mcp.CapabilityUnknown)
+			return nil, errors.New("unknown tool")
 		}
 	}
-	if err = r.checkBusinessAllowed(c.Function.Name); err != nil {
-		return ErrorResult(err)
-	}
-	if err = ctx.Err(); err != nil {
-		return ErrorResult(err)
-	}
-	if c.Function.Name != "read" && (r.Authorize == nil || !r.Authorize(ctx, c)) {
-		return ErrorResult(errors.New("permission denied"))
-	}
-	if err = r.checkBusinessAllowed(c.Function.Name); err != nil {
-		return ErrorResult(err)
-	}
-	if err = ctx.Err(); err != nil {
-		return ErrorResult(err)
-	}
 	var result any
-	switch c.Function.Name {
-	case "read":
-		result, err = r.read(ctx, a)
-	case "write":
-		result, err = r.write(a)
-	case "edit":
-		result, err = r.edit(a)
-	case "bash":
-		result, err = r.bash(ctx, a)
+	if name == "read" {
+		result, err = retryRead(ctx, run)
+	} else {
+		result, err = run()
 	}
 	if err != nil {
-		return ErrorResult(err)
+		return executionError(err)
 	}
 	b, err := json.Marshal(result)
 	if err != nil {
@@ -568,8 +593,21 @@ func (r *Registry) executeRemote(ctx context.Context, c deepseek.ToolCall) strin
 		return ErrorResult(err)
 	}
 	route := r.remoteTools[c.Function.Name]
-	if !(r.planningAllowed && route.capability.Capability == mcp.CapabilityRead) && (r.Authorize == nil || !r.Authorize(ctx, c)) {
-		return ErrorResult(errors.New("permission denied"))
+	planning := r.planningAllowed
+	capability := route.capability.Capability
+	if planning && capability != mcp.CapabilityRead && capability != mcp.CapabilityEdit {
+		return planningDenied(capability)
+	}
+	staging := planning && capability == mcp.CapabilityEdit
+	target := permissionTarget{tool: "mcp", value: route.info.Source + "/" + route.info.RemoteName}
+	if rejection := r.checkPermission(ctx, c, target, staging); rejection != "" {
+		return rejection
+	}
+	if staging {
+		return r.capture(c.Function.Name, c.Function.Arguments, capability, route.capability.Fingerprint)
+	}
+	if planning != r.planningAllowed {
+		return ErrorResult(ErrBusinessLocked)
 	}
 	if err := ctx.Err(); err != nil {
 		return ErrorResult(err)
@@ -601,7 +639,7 @@ func inside(root, p string) bool {
 	rel, err := filepath.Rel(root, p)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
-func (r *Registry) path(raw string, writing bool, missing bool) (string, error) {
+func (r *Registry) path(raw string, writing bool) (string, error) {
 	p := raw
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(r.Workdir, p)
@@ -611,7 +649,7 @@ func (r *Registry) path(raw string, writing bool, missing bool) (string, error) 
 		return "", errors.New("path outside workspace")
 	}
 	real, err := filepath.EvalSymlinks(p)
-	if err != nil && missing && os.IsNotExist(err) {
+	if err != nil && os.IsNotExist(err) {
 		parent := p
 		var suffix []string
 		for {
@@ -689,13 +727,16 @@ func readRegular(p string, max int64) ([]byte, error) {
 	}
 	return b, nil
 }
-func (r *Registry) read(ctx context.Context, a args) (any, error) {
-	p, err := r.path(*a.Path, false, false)
+func (r *Registry) read(ctx context.Context, a args, target permissionTarget) (any, error) {
+	p, err := r.checkedPath(a, target)
 	if err != nil {
 		return nil, err
 	}
 	st, err := os.Stat(p)
-	if err != nil || !st.Mode().IsRegular() {
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
 		return nil, errors.New("not a regular file")
 	}
 	f, err := os.Open(p)
@@ -762,8 +803,8 @@ func (r *Registry) read(ctx context.Context, a args) (any, error) {
 		Lines     int    `json:"lines"`
 	}{out.String(), truncated, lines}, nil
 }
-func (r *Registry) write(a args) (any, error) {
-	p, err := r.path(*a.Path, true, true)
+func (r *Registry) write(a args, target permissionTarget) (any, error) {
+	p, err := r.checkedPath(a, target)
 	if err != nil {
 		return nil, err
 	}
@@ -780,8 +821,8 @@ func (r *Registry) write(a args) (any, error) {
 	}
 	return map[string]any{"written": len(*a.Content)}, nil
 }
-func (r *Registry) edit(a args) (any, error) {
-	p, err := r.path(*a.Path, true, false)
+func (r *Registry) edit(a args, target permissionTarget) (any, error) {
+	p, err := r.checkedPath(a, target)
 	if err != nil {
 		return nil, err
 	}

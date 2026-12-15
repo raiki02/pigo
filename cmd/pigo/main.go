@@ -147,6 +147,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			"-thinking enabled|disabled -show-thinking=true -base-url URL -yes -max-steps N "+
 			"-max-subagents 4 -subagent-max-steps 10 -request-timeout 120s -bash-timeout 60s")
 		fmt.Fprintln(out, "-thinking defaults to DEEPSEEK_THINKING or enabled; -show-thinking=false hides stderr reasoning only, not persistence or API forwarding. Summary requests use thinking disabled.")
+		fmt.Fprintln(out, permissionHelp)
 		fmt.Fprintln(out, workflowHelp)
 		_, _ = fmt.Fprintln(out, subagentHelp)
 		fmt.Fprintln(out, compactionHelp)
@@ -209,7 +210,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		if server.Disabled {
 			continue
 		}
-		fmt.Fprintf(errout, "MCP %s: initializing metadata with configured headers; no project source, task question or workdir sent. Plan mode discovers metadata but exposes no remote tools.\n", server.ID)
+		fmt.Fprintf(errout, "MCP %s: initializing metadata with configured headers; no project source, task question or workdir sent. Plan mode can call tools classified as read.\n", server.ID)
 		remote := factory(server)
 		if remote == nil || reflect.ValueOf(remote).Kind() == reflect.Ptr && reflect.ValueOf(remote).IsNil() {
 			fmt.Fprintln(errout, "MCP initialization stopped: initialization_failed")
@@ -231,28 +232,24 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		remotes = append(remotes, remote)
 	}
 	compactionStarted, compactionFailed := false, false
-	// Each invocation binds callbacks to its own Registry. The input reader and
-	// initialized remote client belong to the process, not to an individual log.
+	// Hold this through the entire confirmation so child events cannot overwrite
+	// a prompt or consume another worker's answer. No model/tool I/O holds it.
+	var displayMu sync.Mutex
+	grants := make(fileGrants)
 	build := func(store *session.Store, mode session.Mode) (*agent.Agent, error) {
-		var registry *tools.Registry
-		auth := func(ctx context.Context, call deepseek.ToolCall) bool {
-			if c.Yes {
-				return true
-			}
+		registry, err := tools.New(c.Workdir, c.BashTimeout, nil)
+		if err != nil {
+			return nil, err
+		}
+		confirm := func(ctx context.Context, req tools.PermissionRequest) bool {
 			if c.Prompt != "" {
 				return false
 			}
-			if info, remote := registry.RemoteTool(call.Function.Name); remote {
-				fmt.Fprintf(errout, "\nAllow MCP service=%s origin=%s tool=%s arguments=%s? [y/N] ",
-					boundedTerminalString(info.Source), boundedTerminalString(info.Origin), boundedTerminalString(info.RemoteName), mcpArgumentsDisplay(call.Function.Arguments))
-			} else {
-				fmt.Fprintf(errout, "\nAllow %s %s? [y/N] ", call.Function.Name, call.Function.Arguments)
-			}
-			answer, err := input.next(ctx)
-			return err == nil && (strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes"))
+			displayMu.Lock()
+			defer displayMu.Unlock()
+			return grants.confirm(ctx, input, errout, registry, req)
 		}
-		registry, err := tools.New(c.Workdir, c.BashTimeout, auth)
-		if err != nil {
+		if err := registry.ConfigurePermissions(c.Permissions, confirm); err != nil {
 			return nil, err
 		}
 		if err := registry.SetRemote(remotes...); err != nil {
@@ -356,6 +353,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			return true, err
 		}
 		registry.SetBusinessAllowed(false)
+		clear(grants)
 		store, a, registry = candidate, next, next.Tools
 		for _, warning := range store.Warnings {
 			fmt.Fprintln(errout, warning)
@@ -411,8 +409,9 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		}
 		return 0
 	}
-	fmt.Fprintln(errout, "Pigo interactive: /help, /new, /list, /resume, /mode, /plan, /execute, /compact, /exit. Ctrl+C cancels an active turn or compaction; at idle it exits.")
+	fmt.Fprintln(errout, "Pigo interactive: /help, /permissions, /new, /list, /resume, /mode, /plan, /execute, /compact, /exit. Ctrl+C cancels an active turn or compaction; at idle it exits.")
 	fmt.Fprintln(errout, workflowHelp)
+	fmt.Fprintf(errout, "Permission mode: %s; %d configured rules.\n", c.Permissions.Mode, len(c.Permissions.Rules))
 	fmt.Fprintln(errout, compactionHelp)
 	fmt.Fprintln(errout, navigationHelp)
 	for {
@@ -433,6 +432,15 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			continue
 		}
 		switch fields[0] {
+		case "/permissions":
+			if len(fields) == 2 && fields[1] == "reset" {
+				clear(grants)
+			} else if len(fields) != 1 {
+				fmt.Fprintln(errout, "Usage: /permissions [reset]")
+				continue
+			}
+			fmt.Fprintf(out, "permission-mode=%s rules=%d temporary-file-grants=%d\n", c.Permissions.Mode, len(c.Permissions.Rules), len(grants))
+			continue
 		case "/mode", "/plan":
 			if fields[0] == "/mode" && len(fields) == 1 {
 				phase := "ready"
@@ -539,7 +547,8 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		case "/exit":
 			return 0
 		case "/help":
-			fmt.Fprintln(out, "Enter a coding task. /exit quits; /help shows help. write/edit/bash require approval unless -yes. Bash is not a sandbox.")
+			fmt.Fprintln(out, "Enter a coding task. /exit quits; /help shows help. Bash is not a sandbox.")
+			fmt.Fprintln(out, permissionHelp)
 			fmt.Fprintln(out, workflowHelp)
 			_, _ = fmt.Fprintln(out, subagentHelp)
 			fmt.Fprintln(out, compactionHelp)
@@ -593,9 +602,9 @@ Navigation makes no model requests and preserves awaiting plans. Sessions live i
 const mcpHelp = `MCP: reads <real workdir>/mcp.json by default; absent file means no MCP client or network.
 -mcp-config PATH loads a single file; relative paths use startup CWD, with no search or merge.
 Configured HTTP services send static headers during startup metadata discovery (also in plan mode).
-Metadata discovery sends no project source, task question or workdir; plan mode exposes no remote tools.
+Metadata discovery sends no project source, task question or workdir; plan mode can call tools classified as read.
 Timeout defaults to 60s, >0 and <=300s; each service cleanup is bounded to 3s.
-In auto/execute every tools/call requires ordinary authorization showing service, origin, remote tool and bounded arguments; -prompt without -yes denies calls.
+MCP calls (including planning reads) use the permission policy. Confirmation shows service, origin, remote tool and bounded arguments.
 -yes skips ordinary authorization only, never plan/await locks or plan approval. Remote results/history are persisted in the session and sent to DeepSeek (including summaries).
 Connection settings come only from current configuration, not restored history; /new and /resume reuse connections.
 Supports MCP 2025-06-18 Streamable HTTP POST JSON/SSE, not stdio, legacy SSE, OAuth or background GET.
@@ -623,6 +632,11 @@ func mcpArgumentsDisplay(raw string) string {
 
 // Bound escaped output, not input bytes; escape LF too to prevent prompt spoofing.
 func boundedTerminalString(text string) string {
+	preview, _ := terminalPreview(text)
+	return preview
+}
+
+func terminalPreview(text string) (string, bool) {
 	var safe strings.Builder
 	safe.WriteByte('"')
 	for _, r := range text {
@@ -634,13 +648,13 @@ func boundedTerminalString(text string) string {
 			part = fmt.Sprintf(`\u%04x`, r)
 		}
 		if safe.Len()+len(part) > 2048 {
-			safe.WriteString("...[truncated]")
-			break
+			safe.WriteString(`...[truncated]"`)
+			return safe.String(), true
 		}
 		safe.WriteString(part)
 	}
 	safe.WriteByte('"')
-	return safe.String()
+	return safe.String(), false
 }
 
 func mcpResultCategory(raw string) string {
@@ -772,7 +786,7 @@ Status goes to stderr, not stdout; children share the workspace and MCP sessions
 
 const workflowHelp = `-mode auto|plan|execute selects the preference for new tasks (default auto), not tool authorization.
 auto handles tasks directly or pauses via propose_plan; it does not guarantee a plan before modifications or roll back prior side effects.
-plan allows only read/propose_plan and pauses for approval; execute handles new tasks directly with ordinary tool authorization.
+plan permits reads, stages edits, denies execution and pauses for approval; execute handles new tasks directly with ordinary tool authorization.
 /mode views preference and phase; /mode auto|plan|execute and /plan set preference and cancel any awaiting plan, even for the same mode, without a model request.
 /execute approves only the current awaiting plan, not the next task or mode preference. /compact does not invalidate or approve a plan.
 -prompt pauses and prints a -session recovery path when a plan is submitted. -yes skips ordinary tool approval only; it cannot unlock plan/awaiting_approval.`

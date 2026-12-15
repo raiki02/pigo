@@ -125,6 +125,9 @@ func startPhase(mode session.Mode) session.Phase {
 }
 
 func (a *Agent) appendWorkflow(w session.Workflow) error {
+	if workflowTerminal(w.Phase) {
+		a.Tools.DiscardPendingOperations()
+	}
 	if err := a.Store.AppendWorkflow(w); err != nil {
 		a.Tools.SetBusinessAllowed(false)
 		return fmt.Errorf("%w: %w", ErrSessionPersistence, err)
@@ -171,6 +174,7 @@ func (a *Agent) ExecutePlan(ctx context.Context) error {
 		return err
 	}
 	a.Tools.SetBusinessAllowed(true)
+	defer a.Tools.SetBusinessAllowed(false)
 	if err := a.Tools.ApplyPendingOperations(ctx); err != nil {
 		w.Phase = session.PhaseFailed
 		if diskErr := a.appendWorkflow(*w); diskErr != nil {
