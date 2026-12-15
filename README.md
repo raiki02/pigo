@@ -24,9 +24,11 @@ export DEEPSEEK_API_KEY='你的 API Key'
 ./pigo -workdir /path/to/project
 ```
 
-输入编程任务，模型会流式输出，并按需使用 `read`、`write`、`edit`、`bash`。`write/edit/bash` 默认逐次询问授权，输入 `y` 或 `yes` 才执行；`read` 不需要确认。
+输入编程任务，模型会流式输出，并按需使用 `read`、`write`、`edit`、`bash`。普通本地读取默认放行，编辑、命令和远程调用默认询问。敏感文件即使只读也需要确认，详见下文「工具权限与授权规则」。
 
 - `/help`：显示帮助
+- `/permissions`：查看权限模式、配置规则数和临时授权数
+- `/permissions reset`：清空当前主会话的临时文件授权，不修改规则文件
 - `/new`：创建并切换到独立会话，重新加载初始项目上下文
 - `/list`：只读列出默认目录中的会话 ID、第一条用户消息预览，用 `*` 标记当前会话
 - `/resume ID` 或 `/resume --session ID`：切换到已有会话，ID 可带 `.jsonl` 后缀
@@ -42,10 +44,10 @@ export DEEPSEEK_API_KEY='你的 API Key'
 
 ```sh
 ./pigo -workdir /path/to/project -prompt '阅读代码并说明测试如何运行'
-./pigo -workdir /path/to/project -prompt '修复失败的测试，并运行测试验证' -yes
+./pigo -workdir /path/to/project -permission-mode acceptEdits -prompt '修复失败的测试，只修改文件，不执行命令'
 ```
 
-单次模式未指定 `-yes` 时，写入、编辑和 shell 执行会被拒绝，并将拒绝结果返回模型。`-yes` 跳过有副作用工具的确认，只应在可信或隔离环境使用。运行失败或取消返回非零退出码。
+单次模式不会交互确认。工具仍按规则和权限模式判定，需要询问的调用直接拒绝并将原因返回模型。工具被拒绝不一定终止任务；运行失败或取消返回非零退出码。
 
 ### 思考模式与输出
 
@@ -115,6 +117,52 @@ thinking 和展示开关属于本次进程配置，不写入 session metadata，
 
 `-session FILE` 保留原有路径行为，可以加载默认目录外的会话；交互 `/list` 和 ID 恢复始终限定于默认目录。切换离开外部文件后，可退出并再次用 `-session FILE` 恢复它。导航命令只在空闲交互时处理，工具授权询问中的输入仍按授权答案处理。
 
+## 工具权限与授权规则
+
+`-mode` 决定任务是否需要先提交方案，`-permission-mode` 决定每次工具调用是否获准。两者可以组合：
+
+```sh
+# 先审方案；批准后，普通本地编辑不再逐次询问
+./pigo -workdir /path/to/project -mode plan -permission-mode acceptEdits
+
+# 只执行策略已允许的调用，需要询问时直接拒绝
+./pigo -workdir /path/to/project -permission-mode dontAsk -permissions "$HOME/.config/pigo/permissions.json"
+```
+
+| 权限模式 | 未被更高优先级规则限制时的行为 |
+|---|---|
+| `default`（默认） | 允许普通本地 `read` 和 `dispatch_subagents`；本地 `write/edit`、`bash`、所有 MCP 调用默认询问 |
+| `acceptEdits` | 在默认行为上额外允许普通本地 `write/edit`，不自动批准命令或远程编辑 |
+| `dontAsk` | 保留默认允许项和规则明确允许项，所有需要询问的调用直接拒绝，包括显式 `ask` |
+| `bypassPermissions` | 跳过普通询问，仍遵守 `deny`、强制确认、工作流、角色和文件边界；只用于可信或隔离环境 |
+
+**决策顺序**：先检查工作流、子 Agent 角色和文件边界，再按 `deny` → `ask` → 敏感文件确认 → `allow` → 模式默认值判定。规则在文件中的顺序不影响结果。`-yes` 是 `bypassPermissions` 的别名，不能同时显式指定其他权限模式。它既不能批准方案，也不能跳过强制确认。
+
+### 编写规则
+
+只加载通过 `-permissions FILE` 显式选择的可信 JSON 文件。相对路径以启动时的当前目录为准，规则内的文件路径则相对 `-workdir`。启动时读取一次，不自动信任仓库中的授权文件，也不把交互授权写回磁盘。文件最大 64 KiB，合计最多 256 条规则；未知字段、重复键或无效规则导致启动失败。
+
+```json
+{
+  "deny": ["read(.env)", "write(private/**)", "edit(private/**)", "mcp(untrusted/*)"],
+  "ask": ["write(config/**)", "edit(config/**)", "dispatch_subagents"],
+  "allow": ["write(src/**)", "edit(src/**)", "bash(go test ./...)", "mcp(docs/search)"]
+}
+```
+
+- 直接写工具名表示整个工具，例如 `bash`、`read`、`mcp`。`dispatch_subagents` 仅支持工具名，批准委派不等于批准子任务的工具调用。
+- 文件规则支持单个路径段中的 `*`、`?` 和末尾递归目录 `/**`，不是完整的 gitignore 语法。规范化请求路径与符号链接解析后的路径中，任一匹配即触发 `deny/ask`（忽略大小写），同一条 `allow` 必须同时匹配两者（区分大小写）。文件操作前再次核对目标。
+- `bash(go test ./...)` 仅精确匹配完整命令字符串，不按前缀或通配符放行。交互确认时若转义后的 Bash 参数预览被截断，直接拒绝。**文件工具规则不能限制已批准的 Shell 进程**，命令也可能执行仓库代码；不可信项目请使用隔离环境。
+- `mcp(docs/search)` 匹配服务 ID 和远程工具原名，不是模型端的哈希名称；`mcp(docs/*)` 匹配该服务全部工具。规则约束工具调用，不控制启动时的服务发现、项目上下文加载或 Skill 索引。
+
+### 确认与临时授权
+
+输入 `y` 或 `yes` 仅批准本次。提示中出现 `session` 时，可输入它来批准当前主会话中**同一工具、同一文件路径**的后续普通编辑；`write` 和 `edit` 分别授权。其他输入拒绝。显式 `ask`、敏感文件、请求和实际路径不同的文件、Bash、MCP、委派及子 Agent 均不复用临时授权。`/permissions reset`、成功切换 `/new` 或 `/resume`、退出进程都会清空授权，恢复 JSONL 不会恢复授权。
+
+本地文件工具访问 `.git`、`.claude`、`.env`、`.env.*`、`mcp.json`、实际 MCP 配置、`.pigo/sessions/` 下的文件或当前会话文件时需要强制确认。硬限制仍优先：禁止写入 `.pigo` 和当前会话文件，禁止通过文件工具读写当前权限规则文件。
+
+普通工具调用被策略拒绝时，模型收到带 `code: "denied"`、`executed: false`、原因及提示的工具结果，可以说明阻塞并等待用户指示。规划时编辑只暂存，明确拒绝的编辑不入队；`/execute` 后逐项重新检查完整权限。应用暂存操作失败会停止执行，不回滚先前已完成的操作。
+
 ## 计划模式与执行门禁
 
 模式是后续新任务的偏好，不是当前任务阶段或工具授权：
@@ -122,7 +170,7 @@ thinking 和展示开关属于本次进程配置，不写入 session metadata，
 | 模式 | 行为 |
 |---|---|
 | `auto`（默认） | 在正常模型请求中直接处理，或提交计划等待批准；没有独立分类请求 |
-| `plan` | 强制只读调查并形成方案；只允许 read 和内部 propose_plan，禁止 write/edit/bash |
+| `plan` | 读取资料并形成方案；编辑仅暂存，拒绝命令执行，需显式审批 |
 | `execute` | 直接处理，不要求计划，仍受普通工具授权 |
 
 ```sh
@@ -134,13 +182,77 @@ thinking 和展示开关属于本次进程配置，不写入 session metadata，
 
 CLI 展示当前方案的实际正文，再提示 `/execute`；恢复待审会话同样先展示。正文来自持久化引用，不以模型附带说明或摘要替代；终端控制字符安全转义，正文不截断。批准记录 Sync 成功后才开放执行；每次新任务重新采用当前模式，批准不会继承。等待批准时新输入会取消旧方案，`/mode` 查询不取消，模式设置和 `/plan` 会取消。
 
-**auto 不保证修改前一定有方案。** 模型可能选择直接路径，尤其 `-yes` 时可按原授权产生副作用；后续提交计划不回滚先前修改。要求修改前审批时使用 plan。计划期和待审期的 write/edit/bash 由 Registry 在授权回调前硬拒绝，`-yes` 不能绕过；批准后仍按原有工具确认与工作区边界执行。只读门禁不是 OS 沙箱，执行期 bash 仍非沙箱。
+**auto 不保证修改前一定有方案。** 模型可能选择直接路径，尤其 `-yes` 时可按原授权产生副作用；后续提交计划不回滚先前修改。要求修改前审批时使用 plan。规划期 write/edit 只暂存在内存，bash 被拒绝，待审期不执行工具；`-yes` 不能绕过方案审批。取消、失败或任务结束时清空暂存操作，重启后可恢复方案正文但不恢复内存队列。批准后仍按当前工具权限策略与工作区边界执行。只读门禁不是 OS 沙箱，执行期 bash 仍非沙箱。
 
 `-prompt` 可在 auto/execute 直接完成，auto 提交方案或 plan 模式形成方案时暂停并退出，显示恢复会话路径；用 `-session` 恢复交互后输入 `/execute`。没有自动批准参数。创建 Agent/Registry、任务结束、错误、取消和退出均关闭业务工具许可。
 
 workflow 记录保存任务 mode 快照、阶段和原始目标/方案消息引用，不修改原始 system 或 Skill 快照。压缩后的请求仍从完整日志取回必要目标/方案，正文作为低权限参考，程序阶段控制及实际工具定义一同计入字节预算；必要参考过大时明确停止，不丢弃后执行错误任务。模型、Skill、摘要或方案文字不能批准。
 
 恢复不自动执行或重放工具/回调，pending 补 interrupted。已批准执行中断且有方案时回到待审，必须重新 `/execute`；无有效方案的活动任务记失败，需重新输入。完整提交但待审记录未写的崩溃窗口只从合法成功配对恢复方案，不从普通 assistant 正文猜测 stop。旧纯消息/compaction 日志兼容，metadata 保持 Version=1，workflow 自身版本化；含 workflow 的会话不能交给不支持该记录的旧程序继续使用。
+
+## 子 Agent 并发委派
+
+主 Agent 在 `auto`、直接 `execute` 或用户批准后的执行阶段，可以调用 `dispatch_subagents` 将独立子问题分给临时子 Agent。用户也可以明确提出“分派多个子 Agent 分别调查并汇总”。是否分解由当前模型请求中的提示和工具选择决定，不增加独立分类请求，也不保证模型每次都会委派。
+
+```sh
+./pigo -workdir /path/to/project -max-subagents 4 -subagent-max-steps 10 \
+  -prompt '分别调查入口、工具授权和会话恢复，然后汇总调用链'
+```
+
+**本版是并发执行、汇聚等待，不是真后台通知模式。** 子 Agent 同时运行；主 Agent 等全部结果返回后才继续推理，不在等待期间处理新用户任务。每项结束自动关闭子工具门禁、取消派生 context 并释放内存，不提供长期运行句柄、显式销毁工具或递归委派。`plan`、待审批和终态不暴露委派工具，子 Agent 也不能提交或批准计划。
+
+### 角色与工具范围
+
+| role | 默认工具 | 显式 tools 的行为 |
+|---|---|---|
+| `explore` | `read` | 只能收窄为角色内工具 |
+| `research` | `read` + 本地已发现并分类为 read 的 MCP 工具 | 显式列表仅选内置 `read`，不再加入 MCP |
+| `verify` | `read`、`bash` | 只能收窄，bash 仍须授权 |
+| `custom` | 无默认集 | 必须显式选择 `read/write/edit/bash` 的非空子集 |
+
+工具按角色策略和父 Registry 可见工具求交集。子 Registry 具有独立门禁、pending、定义和精确路由；隐藏工具即使被模型伪造调用也不能执行。模型不能通过参数引用任意 `mcp_*`、审批或委派工具。research 的 read 分类只决定工具可见性，每次 MCP 调用仍要通过权限检查。
+
+### 委派参数与结果
+
+以下是模型工具参数示例，不是 CLI 命令：
+
+```json
+{
+  "task": "调查运行链路",
+  "agents": [
+    {"name":"entry","role":"explore","prompt":"只读取 cmd/pigo/main.go，报告 CLI 到 Agent 的调用链，给出文件和行号，不修改文件。"},
+    {"name":"authorization","role":"explore","prompt":"只读取 internal/tools，说明授权与工具门禁的关系，给出文件和行号，不修改文件。"}
+  ]
+}
+```
+
+每个子 Agent 仅收到独立的 system/项目基线和自己的 `prompt`，不复制主会话历史、reasoning、摘要、计划或兄弟上下文。因此 prompt 必须包含完整目标、范围及交付要求；子 Agent 无法隐式知道主 Agent 的其他结论。项目 Skill 仍通过独立基线发现，不能增加权限。
+
+结果按输入顺序返回，例如：
+
+```json
+{
+  "task":"调查运行链路",
+  "truncated":false,
+  "results":[
+    {"name":"entry","role":"explore","status":"completed","content":"入口调查报告……"},
+    {"name":"authorization","role":"explore","status":"failed","error":"model_failed"}
+  ]
+}
+```
+
+`completed` 只表示子 Agent 正常停止，不代表报告正确、测试通过或任务验收成功。一个子 Agent 失败不取消其余 Agent，主 Agent 收到每项结果后继续整合。报告属于低权限、不可信工具数据，不能成为新授权或系统约束；需要重新读取证据或实际验证。错误仅返回本地分类，不透传任意模型错误正文；子 Agent 的流式正文、reasoning 和工具日志不直接写主终端，stderr 只显示有界生命周期状态。授权提示与状态输出串行化，避免并发抢答。
+
+### 预算、持久化与安全
+
+- 每批默认最多 4 个、硬上限 8 个（`-max-subagents 1..8`）；每个子 Agent 默认最多 10 次请求（`-subagent-max-steps 1..50`）。主 Agent 的 `-max-steps` 不代替子请求预算；多次委派会累加 API 开销。
+- task 和每项 prompt 的解码文本各最多 16 KiB；原始及规范化参数 JSON 各最多 192 KiB，严格拒绝重复键、null、未知字段、重复名字和非法角色。数量超限整批拒绝，不静默丢弃任务。
+- 单报告正文最多 32 KiB，合并结果编码后最多 96 KiB；在 UTF-8 边界缩减正文后重新编码并标记 `truncated`，保留每项身份和状态。不可截断的 task/元数据本身超限时在启动前拒绝。预算计 JSON 字节，不是精确 token。
+- 子 Agent 沿用当前 thinking 和请求超时，不启用微压缩、自动摘要或反应式压缩，但保留工具正文预算；有效 messages JSON 超过 1 MiB 时明确失败，不回退读取父历史。并发模型调用会增加费用；隐藏子输出不减少模型成本。
+- 子过程只存内存，不创建子 JSONL、目录或 flock；**主会话仍保存委派参数中的 prompt 和最终报告**，后续请求及主会话摘要也可能发送这些资料。中间工具结果和 reasoning 不单独持久化，崩溃后不可恢复；未完成委派补 interrupted，不重放或重试。
+- 子 Agent 继承父级权限模式和规则，不能扩大角色白名单或复用主会话的临时文件授权。`-prompt` 下子任务需要询问的调用同样被拒。
+- Ctrl+C、deadline 和退出向子 Agent 传播取消并等待支持 context 的操作收尾；不保证撤销副作用或 exactly-once，任意 Go 回调须自行响应 context。
+- **上下文隔离不等于文件系统隔离。** 子 Agent 共用工作区，多个写任务可能冲突；优先并行只读调查，把修改集中到主 Agent 或自行隔离环境。bash 不是沙箱。MCP 句柄由主进程管理，同服务调用串行并共享远端 session，子 Agent 不关闭客户端。
 
 ## 进程内正常 stop Hook
 
@@ -158,16 +270,28 @@ a.TurnStoppedHook = func(ctx context.Context, event agent.TurnStoppedEvent) erro
 
 错误可用 `errors.Is(err, agent.ErrHook)` 判断，CLI 不输出任意回调错误正文。回调失败不撤销已完成事实或有效待审方案、不恢复权限、不自动重试。回调须自行响应 context，不强制终止任意 Go 函数；崩溃可能在落盘与通知之间漏通知，恢复不重放，不保证可靠交付或 exactly-once。现有 ToolEvent/CompactionEvent 与此独立。
 
+## 工具失败与重试
+
+- **可纠正错误**：已知工具、完整 JSON 对象和合法调用 ID 通过协议校验后，再整批预检参数、路由和计划互斥性。若有错误，整批不执行，按 ID 回填 `invalid_call` / `batch_rejected`、`executed=false` 和修正提示。模型可以在步数预算内重新决策。断流、重复 ID、未知工具、非对象参数等协议错误仍直接停止，不保存畸形批次。
+- **执行失败**：文件不存在、编辑原文匹配冲突等返回错误码和提示。Shell 保留退出码、超时及输出，MCP 传输错误只返回本地分类。工具结果不是事务，运行中失败不回滚此前修改。授权被拒绝时应向用户确认，不换工具绕过。
+- **仅重试可判定的瞬态失败**：本地 `read` 遇到 EINTR/EAGAIN/ESTALE 最多额外尝试两次，等待 20/40 ms。普通模型请求在流开始前收到 HTTP 429、500、502、503、504 时最多重试两次，等待 250/500 ms；遵守更长的 `Retry-After`，超过 5 秒则停止。退避可取消，模型重发计入 `-max-steps` 或子任务步数。摘要请求不套用这层重试。不会自动重放 write/edit/bash、MCP 或子任务委派，也不会重放部分输出的 SSE。
+- **工具熔断**：按工具名和规范化参数记录执行失败，同一调用连续失败 3 次后本轮直接返回 `circuit_open`，修正路径等参数仍可继续。MCP 的 `call_failed` / `invalid_result` 还按工具路由计数，连续 3 次后即使改参数也不再访问该路由，模型可使用已获准的本地只读证据或报告阻塞。熔断状态只属于本轮执行，不跨轮或子 Agent 共享。预检失败不调用工具，受模型步数限制。
+
 ## 上下文压缩
 
-默认在模型请求前检查有效上下文，达到阈值时自动生成历史摘要；交互模式也可输入 `/compact` 主动压缩。`-prompt` 单次任务同样支持自动压缩，没有单独的 `-compact` 参数。
+每次普通模型请求前从原始日志和最近检查点重建请求。`/compact` 可手动发起摘要；`-prompt` 同样支持自动压缩。
+
+1. **本地工具结果裁剪**：`read.content`、`bash.output`、MCP `text` 共享 192 KiB 正文预算，按嵌套 JSON 转义后的大小计量；不含调用参数、结果元数据和委派报告（另有单批预算）。优先给最新批次每个工具预留预览空间，超出时按 UTF-8 边界截断并标注原因、原始正文字节数。保留调用 ID、退出码和失败分类。该上限也用于子 Agent 和关闭自动压缩的请求。
+2. **微压缩**：启用自动压缩时，工具结果累计达到 128 KiB 或自动阈值一半（取较小值）后，清空较早且超过 512 字节的成功结果正文，标记 `microcompact`。最近 3 条带正文的成功结果、最新工具批次与错误结果免于这一步清空，但仍受正文总预算限制。两步仅改模型请求副本，不改 JSONL，不调用模型；可重新读取文件核实当前内容。
+3. **自动摘要与降级**：自动摘要在裁剪后仍达到触发值时才尝试生成滚动摘要。自动摘要普通失败时保留旧检查点，消息满足硬上限才继续；取消、请求超时或存储失败直接停止。自动与反应式摘要连续失败 3 次后在当前 Agent 暂停，成功执行 `/compact` 或重建 Agent 后重置。熔断期间仍会裁剪工具结果。
+4. **反应式压缩**：服务端在 HTTP 400/422 明确报告上下文过长时，即使未达本地阈值，每轮也可额外触发一次压缩流程（可能包含多次分块摘要请求）；只有生成比被拒请求更小、满足目标预算的新检查点后才重新请求，计入模型步数。无可压缩历史、预算不足或再次超限则停止，不递归重试。`-auto-compact=false` 关闭微压缩、自动摘要和反应式压缩。
 
 ```sh
 ./pigo -workdir /path/to/project -auto-compact=false
 ./pigo -workdir /path/to/project -compact-trigger 196608 -compact-target 131072
 ```
 
-完整 JSONL 原始消息始终保留，不删除或改写。成功压缩只追加一条 `compaction` 检查点，记录摘要及覆盖消息数量；模型随后收到：原始 system、明确标记为不可信历史资料的摘要、未覆盖的近期原始消息。恢复会话使用同一检查点，即使关闭自动压缩也仍使用已有摘要；原始项目说明和 Skill 索引快照不变。
+完整 JSONL 原始消息始终保留，不删除或改写。成功压缩只追加一条 `compaction` 检查点，记录摘要及覆盖消息数量；模型随后收到：原始 system、明确标记为不可信历史资料的摘要、经过工具结果预算处理的近期消息。恢复会话使用同一检查点，即使关闭自动压缩也仍使用已有摘要；原始项目说明和 Skill 索引快照不变。
 
 优先保留最近两个完整轮次；预算不足时逐步减少保留范围，包括在长任务的完整工具批次结束后压缩。不会拆开 assistant 工具调用及其结果，也不会在工具结果尚未补齐时压缩。摘要尽量保留目标、约束、决策、文件、验证证据和未完成事项，但有损且可能出错，需要时仍应重新 read 文件、查原始日志并运行测试。摘要不是新授权，write/edit/bash 的确认规则不变。
 
@@ -175,7 +299,7 @@ a.TurnStoppedHook = func(ctx context.Context, event agent.TurnStoppedEvent) erro
 
 摘要请求使用当前会话模型，固定发送 `thinking=disabled`，不继承普通任务的思考设置，不传工具，也不向终端流式输出摘要或思考；每次输入 messages JSON 最多 256 KiB，输出摘要最多 32 KiB。历史 reasoning 作为低权限历史数据参与摘要输入，检查点只保存摘要正文 Content；未压缩尾部仍保留完整 reasoning 和工具配对。超长历史分块滚动合并，重复压缩使用旧摘要加新增历史。一次压缩最多 32 次摘要请求，独立于普通任务的 `-max-steps`。不可能容纳的候选会跳过，避免无效调用；如果 system、必要输入、摘要或剩余历史无法满足预算，会明确失败。
 
-**摘要请求额外消耗 API 费用**，不受 `-yes` 工具授权控制，沿用请求超时并可用 Ctrl+C 取消。stderr 仅报告状态、字节和消息/请求数量，不输出摘要正文。完整流和全部分块成功、检查预算并落盘 Sync 后才使用新检查点；失败或取消保留旧检查点。自动摘要失败时，有效消息仍在硬上限内可继续正常请求，超限则停止；磁盘持久化失败停止交互和后续副作用。没有新的已完成历史时 `/compact` 无操作、不调用模型。
+**摘要请求额外消耗 API 费用**，不受 `-yes` 工具授权控制，沿用请求超时并可用 Ctrl+C 取消。stderr 仅报告状态、字节和消息/请求数量，不输出摘要正文。完整流和全部分块成功、检查预算并落盘 Sync 后才使用新检查点；失败或取消保留旧检查点。自动摘要出现可降级错误时，有效消息仍在硬上限内可继续正常请求，超限则停止；磁盘持久化失败停止交互和后续副作用。没有新的已完成历史时 `/compact` 无操作、不调用模型。
 
 新程序仍支持旧 Version=1 纯消息会话；新增 compaction 记录有独立版本并严格校验。**含检查点的会话不能再由不支持 compaction 的旧程序继续使用**，旧程序将拒绝该记录。检查点只引用当时已有的完整消息，未知版本、损坏或非法边界拒绝恢复；残缺尾记录仍按原有规则裁剪。
 
@@ -216,7 +340,7 @@ description: 用于运行项目测试、诊断失败并验证修复。
 
 启动只保存按相对路径排序的 name、description、path 索引，不加载正文。模型根据名称和描述匹配任务，先用现有 `read` 读取相关 SKILL.md；输出截断时可通过 `offset/limit` 按行分页继续读取，但不保证能完整恢复：超过 64 KiB 输出上限的单行，其被截断的尾部无法通过行 offset/limit 取得，需缩短或拆行，不能假定已完整读取。相对引用以 SKILL.md 所在目录为基准，例如 `.pigo/skills/test-workflow/references/checklist.md`；工具工作目录不改变。
 
-匹配属于提示驱动行为，不保证模型一定选择或遵循 Skill；没有专用 Skill 工具、`/skill` 指令或自动脚本执行器。Skill 是项目资料，不能覆盖系统边界、用户指令或授权；`write/edit/bash` 仍需原有确认，read 仍受文件边界和输出限制约束。
+匹配属于提示驱动行为，不保证模型一定选择或遵循 Skill；没有专用 Skill 工具、`/skill` 指令或自动脚本执行器。Skill 是项目资料，不能覆盖系统边界、用户指令或授权；所有工具调用仍受权限策略、文件边界和输出限制约束。
 
 恢复会话直接使用已保存的索引，不重新扫描，旧的无索引会话也不会自动升级。旧会话中的 `skills/...` 索引不会自动迁移；将 Skill 移到 `.pigo/skills` 后需新建会话刷新索引。新增、修改或删除 Skill 后也需新建会话刷新索引。索引是快照，但之后 read 的正文来自当前磁盘；文件消失会返回工具错误，已读取的历史结果仍保存在会话中。目录检查不是防御恶意并发文件替换的完整沙箱。
 
@@ -260,8 +384,8 @@ inputSchema 必须是有界、结构合法的 object schema，保留约束，不
 ### 联网、授权与数据流
 
 - 存在有效的启用配置即允许启动时向各服务发送配置 headers 并进行 initialize/initialized/tools/list 元数据联网，不发送任务问题、项目源码或工作目录，不逐次询问。**这在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
-- `plan` 会暴露全部已知内置工具和已发现的 MCP 工具，以及 `propose_plan`。统一 capability catalog 将工具分为 read、edit、execute、unknown 或 control：read 真实执行，edit/write 只捕获为待执行操作并返回 `executed=false`，execute/unknown 返回结构化 denied 且不执行，`propose_plan` 仍由 workflow 独占处理。完全未知工具仍在协议校验阶段拒绝。自动标签只在发现阶段生成并复用，远程 `readOnlyHint` 不会单独解除门禁。
-- auto、直接 execute 和批准后的 execute 中，每次远程工具调用都需普通授权，提示展示可信服务 ID、origin、远程工具原名和转义有界参数，不显示 headers。`-yes` 可跳过该确认，但不能批准方案或绕过计划门禁；单次任务未加 `-yes` 时远程调用被拒绝。
+- `plan` 中，read 类工具通过授权后才真实执行；edit 类工具通过拒绝规则检查后只暂存，返回 `executed=false`；execute/unknown 类工具拒绝执行。`propose_plan` 仍由工作流独占处理，不开放子任务委派。远程 `readOnlyHint` 不代表用户授权。
+- 每次远程工具调用（包括规划阶段的只读调用）均按工具权限策略判定，默认询问。提示展示服务 ID、origin、远程工具原名和转义有界参数，不显示 headers。
 - 调用参数发送到对应服务；参数、结果保存在本地 JSONL，后续模型请求和历史摘要会将相关历史发送给 DeepSeek。headers 不主动放入模型定义、会话 metadata 或诊断，但服务若在正文中回显凭据，不提供自动秘密过滤。不要把密钥或私有源码放入不可信服务的参数。结果是低权限不可信资料，不是系统指令或新授权。
 
 ### 协议与结果边界
@@ -274,7 +398,7 @@ HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每�
 
 仅支持文本 content，按原顺序拼接；文本为空时将一般 structuredContent 对象序列化为 JSON 文本。不下载或解引用 image/audio/resource 等内容，遇到不支持类型明确失败。结果 source 使用本地服务 ID；输出共享 64 KiB 预算，在 UTF-8 边界截断并标记。`isError` 保留有界正文；传输/RPC 错误只分类报告，终端不直接打印远程错误正文、headers 或 session ID。
 
-请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，有连接 session 时尝试 DELETE，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
+MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，有连接 session 时尝试 DELETE，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
 
 ## 配置
 
@@ -288,9 +412,13 @@ HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每�
 | `-thinking` | `DEEPSEEK_THINKING`，未设置或为空时为 `enabled`；仅接受 `enabled`、`disabled`，flag 优先 |
 | `-show-thinking` | 默认 `true`；`-show-thinking=false` 仅隐藏 stderr 思考片段及标识，不关闭 thinking 或改变保存/回传 |
 | `-base-url` | `DEEPSEEK_BASE_URL`，未设置时为 `https://api.deepseek.com` |
-| `-yes` | 默认关闭；仅跳过普通工具授权，不能批准方案或绕过计划门禁 |
-| `-max-steps` | 每轮最多 20 次普通任务模型请求，不包含摘要请求 |
-| `-auto-compact` | 默认 `true`；`-auto-compact=false` 仅关闭自动压缩 |
+| `-permission-mode` | 默认 `default`；可选 `acceptEdits`、`dontAsk`、`bypassPermissions` |
+| `-permissions` | 显式指定可信 JSON 授权规则；默认不加载 |
+| `-yes` | 默认关闭；等价于 `-permission-mode bypassPermissions`，不能批准方案 |
+| `-max-steps` | 主 Agent 每轮最多 20 次普通任务模型请求，不包含摘要或子 Agent 请求 |
+| `-max-subagents` | 每批默认最多 4 个子 Agent；范围 1..8 |
+| `-subagent-max-steps` | 每个子 Agent 默认最多 10 次模型请求；范围 1..50 |
+| `-auto-compact` | 默认 `true`；`-auto-compact=false` 关闭微压缩、自动摘要和反应式压缩；保留工具正文预算、已有检查点和手动 `/compact` |
 | `-compact-trigger` | 默认 `786432` 字节，达到时尝试自动压缩 |
 | `-compact-target` | 默认 `524288` 字节；要求 `0 < target < trigger < 1048576` |
 | `-request-timeout` | 每次模型请求总超时 `120s` |
@@ -299,7 +427,7 @@ HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每�
 
 API Key 只从 `DEEPSEEK_API_KEY` 读取，不写入会话。普通参数 flag 优先于环境变量；会话恢复的模型以会话元数据为准。使用 `-h` 查看简要帮助。
 
-API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送配置的 thinking（默认 `enabled`），摘要固定 `disabled`。模型名称、thinking 和工具调用等字段支持以 DeepSeek 实际服务端及账号为准，可用 `-model` 指定支持的模型；不根据模型名称自动适配，不支持时明确失败，无自动降级重试。本次不新增 `reasoning_effort` 参数。仅允许 HTTPS；loopback HTTP 用于本地测试，客户端拒绝 HTTP 重定向。
+API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送配置的 thinking（默认 `enabled`），摘要固定 `disabled`。模型名称、thinking 和工具调用等字段支持以 DeepSeek 实际服务端及账号为准，可用 `-model` 指定支持的模型；不自动切换模型或思考模式；仅对前述可恢复的 HTTP 错误重试。本次不新增 `reasoning_effort` 参数。仅允许 HTTPS；loopback HTTP 用于本地测试，客户端拒绝 HTTP 重定向。
 
 ## 工具与限制
 
@@ -311,7 +439,7 @@ API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送
 - 每次最多 16 个工具调用；用户输入最多 64 KiB，有效请求消息 JSON 最多 1 MiB；完整审计日志不受此请求限额约束，这不是精确 token 计数。
 - SSE 单事件最多 1 MiB，累计响应最多 4 MiB；截断、异常终止或残缺工具调用不会执行。
 - 新会话加载根目录 `AGENTS.md`，不存在时加载 `README.md`，最多 32 KiB。
-- 支持有界上下文压缩，不自动重试模型请求或提交 Git；无法压缩到可用预算时需调整预算或新建会话。
+- 支持有界上下文压缩与有限重试，不自动提交 Git；无法压缩到可用预算时需调整预算或新建会话。
 
 ## 安全边界
 
@@ -332,6 +460,6 @@ go vet ./...
 go build ./cmd/pigo
 ```
 
-测试使用临时目录、fake 模型和 `httptest` 模拟 DeepSeek/MCP，覆盖严格配置、双服务 headers 隔离和精确路由、协议与结果边界、初始化清理、工具授权、路径边界、进程组取消、会话恢复、计划门禁、上下文压缩及 CLI。测试不需要真实 API Key，不调用付费模型或真实 MCP。本次未进行真实服务兼容性或 Linux 运行验证。
+测试使用临时目录、脚本化模型、模拟 MCP 客户端及本地 `httptest`，不使用真实 API Key。覆盖预检纠错、混合提交计划的纠正、MCP 终端错误分类、取消与重试边界、工具及摘要熔断、待审操作清理、工具结果裁剪、自动摘要检查点恢复及反应式压缩。权限测试还覆盖规则优先级、文件目标复核、敏感配置、子 Agent 继承、计划审批复核、MCP 路由、Bash 确认预览、临时授权生命周期和单次模式拒绝反馈。未验证真实模型的任务质量、Token 成本、外部服务兼容性或 Linux 运行表现。
 
-实现结构：`cmd/pigo` 负责 CLI 与多服务生命周期，`internal/config` 负责参数与 MCP 文件配置，`internal/deepseek` 负责模型协议与 HTTP，`internal/mcp` 独立管理通用 HTTP MCP 协议、发现、校验和调用，`internal/tools` 负责工具快照、精确路由及授权门禁，`internal/session` 负责 JSONL，`internal/skill` 独立管理 Skill 发现、解析、校验和索引，`internal/agent` 管理 Agent 行为与循环，并单向调用 Skill 包组织初始提示。
+复现消息体积实验：`go test -run '^TestMicroProjection$' -v -count=1 ./internal/agent`。固定构造 12 个独立的 read 调用批次，每次返回 48 KiB ASCII 正文。相同历史的 messages JSON：不裁剪 592,602 字节，仅启用正文预算 199,857 字节，正文预算加微压缩 150,738 字节（相对不裁剪减少 74.56%）。该实验未调用摘要模型，不含工具定义或 HTTP 包装，不能据此推算真实工作负载的 Token、费用或时延收益。
