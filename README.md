@@ -424,7 +424,7 @@ MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远
 | `-request-timeout` | 每次模型请求总超时 `120s` |
 | `-bash-timeout` | 默认 `60s`，最大 `300s`；工具可指定 1–300 秒覆盖值 |
 | `-mcp-config` | 默认真实 workdir 下的 `mcp.json`；显式相对路径按启动 CWD 解析，缺失报错 |
-| `-log-file` | 默认 `<真实 workdir>/.pigo/logs/pigo.log`（JSONL 诊断日志；目录 0700、文件 0600，超过 8 MiB 轮转为 `pigo.log.1`）；`off` 关闭；显式相对路径按启动 CWD 解析；日志文件不可被 `write`/`edit` 修改 |
+| `-log-file` | 默认 `<真实 workdir>/.pigo/logs/<session-id>.log`（每个会话独立 JSONL 诊断日志，`<session-id>` 为会话 JSONL 文件名去掉 `.jsonl`；目录 0700、文件 0600，超过 8 MiB 轮转为 `<session-id>.log.1`）；显式 `PATH` 表示所有会话共用的单文件（相对路径按启动 CWD 解析）；`off` 关闭；日志文件不可被 `write`/`edit` 修改 |
 
 API Key 只从 `DEEPSEEK_API_KEY` 读取，不写入会话。普通参数 flag 优先于环境变量；会话恢复的模型以会话元数据为准。使用 `-h` 查看简要帮助。
 
@@ -432,7 +432,7 @@ API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送
 
 ## 诊断日志
 
-默认将运行期的模型行为与错误事件追加到 `<真实 workdir>/.pigo/logs/pigo.log`（JSON Lines，一行一个 JSON 对象；目录 0700、文件 0600；约 8 MiB 时轮转为 `pigo.log.1`，rename 失败继续追加原文件）。`-log-file PATH` 可改路径（相对路径按启动 CWD 解析），`-log-file off` 完全关闭且不创建目录/文件。启动时日志无法打开会打印 `Log disabled: ...` 并继续运行；运行期写入失败会静默禁用日志，不影响任务与退出码。
+默认按会话将运行期的模型行为与错误事件追加到 `<真实 workdir>/.pigo/logs/<session-id>.log`（JSON Lines，一行一个 JSON 对象；`<session-id>` 与会话 JSONL 同名，例如 `20261216T112638-2157428704.log`；目录 0700、文件 0600；约 8 MiB 时轮转为 `<session-id>.log.1`，rename 失败继续追加原文件）。新建会话创建对应日志；`/new`、`/resume` 切换会话后写入新会话的日志，旧会话日志不再写入；恢复同一会话（`-session FILE`、`/resume ID`）会继续追加到该会话已有日志。`-log-file PATH` 显式指定单个共享日志文件（相对路径按启动 CWD 解析，所有会话共用），`-log-file off` 完全关闭且不创建目录/文件。启动时日志无法打开会打印 `Log disabled: ...` 并继续运行；运行期写入失败会静默禁用日志，不影响任务与退出码。
 
 每行固定包含 `time`、`level`（`info`/`warn`/`error`）、`event`、`component`（`main`、`dispatcher` 或子 Agent 的 `child:<name>`）及事件字段。覆盖事件：
 

@@ -23,21 +23,35 @@ func TestLogFileFlagDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, err := logFileParse(t, dir)
-	if err != nil || c.LogFile != filepath.Join(real, ".pigo", "logs", "pigo.log") {
-		t.Fatalf("default log file: %q %v", c.LogFile, err)
+	if err != nil || c.LogFile != "" || c.LogDir != filepath.Join(real, ".pigo", "logs") {
+		t.Fatalf("default log: file %q dir %q %v", c.LogFile, c.LogDir, err)
+	}
+	sessionPath := filepath.Join(real, ".pigo", "sessions", "20261216T112638-2157428704.jsonl")
+	want := filepath.Join(real, ".pigo", "logs", "20261216T112638-2157428704.log")
+	if got := c.LogPath(sessionPath); got != want {
+		t.Fatalf("LogPath: %q want %q", got, want)
+	}
+	if got := c.LogPath(""); got != "" {
+		t.Fatalf("LogPath empty session: %q", got)
 	}
 }
 
 func TestLogFileFlagOffAndCustom(t *testing.T) {
 	dir := t.TempDir()
 	c, err := logFileParse(t, dir, "-log-file", "off")
-	if err != nil || c.LogFile != "" {
-		t.Fatalf("off: %q %v", c.LogFile, err)
+	if err != nil || c.LogFile != "" || c.LogDir != "" {
+		t.Fatalf("off: file %q dir %q %v", c.LogFile, c.LogDir, err)
+	}
+	if got := c.LogPath(filepath.Join(dir, ".pigo", "sessions", "x.jsonl")); got != "" {
+		t.Fatalf("off LogPath: %q", got)
 	}
 	custom := filepath.Join(t.TempDir(), "custom.log")
 	c, err = logFileParse(t, dir, "-log-file", custom)
-	if err != nil || c.LogFile != custom {
-		t.Fatalf("custom: %q %v", c.LogFile, err)
+	if err != nil || c.LogFile != custom || c.LogDir != "" {
+		t.Fatalf("custom: file %q dir %q %v", c.LogFile, c.LogDir, err)
+	}
+	if got := c.LogPath(filepath.Join(dir, ".pigo", "sessions", "x.jsonl")); got != custom {
+		t.Fatalf("custom LogPath: %q want %q", got, custom)
 	}
 }
 

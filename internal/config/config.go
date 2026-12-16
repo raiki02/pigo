@@ -21,7 +21,8 @@ type Config struct {
 	ShowThinking                             bool
 	APIKey                                   string `json:"-"`
 	MCPConfig                                string
-	LogFile                                  string      `json:"-"`
+	LogFile                                  string      `json:"-"` // explicit -log-file PATH (single shared file)
+	LogDir                                   string      `json:"-"` // default per-session log directory
 	MCPServers                               []MCPServer `json:"-"`
 	Yes                                      bool
 	MaxSteps                                 int
@@ -44,7 +45,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	f.StringVar(&c.Workdir, "workdir", ".", "project directory")
 	f.StringVar(&c.MCPConfig, "mcp-config", "", "single MCP config file (relative to startup CWD); default workdir/mcp.json")
-	f.StringVar(&c.LogFile, "log-file", "", "diagnostic log file (default workdir/.pigo/logs/pigo.log; 'off' disables)")
+	f.StringVar(&c.LogFile, "log-file", "", "diagnostic log file (default per-session workdir/.pigo/logs/<session-id>.log; 'off' disables)")
 	f.StringVar(&c.Prompt, "prompt", "", "single prompt")
 	f.StringVar(&c.Session, "session", "", "resume JSONL session")
 	f.StringVar(&c.Mode, "mode", "auto", "session mode: auto|plan|execute (not tool authorization)")
@@ -112,9 +113,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	switch c.LogFile {
 	case "off":
-		c.LogFile = ""
+		c.LogFile, c.LogDir = "", ""
 	case "":
-		c.LogFile = filepath.Join(c.Workdir, ".pigo", "logs", "pigo.log")
+		c.LogFile, c.LogDir = "", filepath.Join(c.Workdir, ".pigo", "logs")
 	default:
 		c.LogFile, err = filepath.Abs(c.LogFile)
 		if err != nil {
@@ -179,6 +180,23 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		return c, errors.New("DEEPSEEK_API_KEY is required")
 	}
 	return c, nil
+}
+
+// LogPath returns the diagnostic log path for sessionPath. An explicit
+// -log-file PATH always wins (one shared file); otherwise each session gets
+// <LogDir>/<session-id>.log. Empty result means logging is disabled.
+func (c Config) LogPath(sessionPath string) string {
+	if c.LogFile != "" {
+		return c.LogFile
+	}
+	if c.LogDir == "" || sessionPath == "" {
+		return ""
+	}
+	id := strings.TrimSuffix(filepath.Base(sessionPath), ".jsonl")
+	if id == "" || id == "." || id == ".." {
+		return ""
+	}
+	return filepath.Join(c.LogDir, id+".log")
 }
 
 func ValidateURL(raw string) error {

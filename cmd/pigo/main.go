@@ -162,15 +162,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		return 2
 	}
 	var diag *eventlog.Logger
-	if c.LogFile != "" {
-		l, logErr := eventlog.Open(c.LogFile, eventlog.DefaultMaxBytes, c.APIKey)
-		if logErr != nil {
-			fmt.Fprintln(errout, "Log disabled:", boundedTerminalString(logErr.Error()))
-		} else {
-			diag = l
-			defer diag.Close()
-		}
-	}
+	var diagPath string
 	trace := func(component string) agent.TraceFunc {
 		return func(level, event string, fields map[string]any) {
 			if diag == nil {
@@ -193,6 +185,31 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		return 1
 	}
 	defer func() { store.Close() }()
+	syncDiag := func(sessionPath string) {
+		path := c.LogPath(sessionPath)
+		if path == diagPath && (diag != nil || path == "") {
+			return
+		}
+		if diag != nil {
+			_ = diag.Close()
+			diag, diagPath = nil, ""
+		}
+		if path == "" {
+			return
+		}
+		l, logErr := eventlog.Open(path, eventlog.DefaultMaxBytes, c.APIKey)
+		if logErr != nil {
+			fmt.Fprintln(errout, "Log disabled:", boundedTerminalString(logErr.Error()))
+			return
+		}
+		diag, diagPath = l, path
+	}
+	defer func() {
+		if diag != nil {
+			_ = diag.Close()
+		}
+	}()
+	syncDiag(store.Path)
 	for _, w := range store.Warnings {
 		fmt.Fprintln(errout, w)
 	}
@@ -204,7 +221,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		"request_timeout_ms": c.RequestTimeout.Milliseconds(), "bash_timeout_ms": c.BashTimeout.Milliseconds(),
 		"auto_compact": c.AutoCompact, "compact_trigger_bytes": c.CompactTrigger, "compact_target_bytes": c.CompactTarget,
 		"mcp_servers": len(c.MCPServers), "permission_rules": len(c.Permissions.Rules),
-		"session_path": store.Path, "log_path": c.LogFile,
+		"session_path": store.Path, "log_path": c.LogPath(store.Path),
 	})
 	logEvent("info", "session.open", map[string]any{"path": store.Path, "warnings": len(store.Warnings)})
 	for _, w := range store.Warnings {
@@ -415,6 +432,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		registry.SetBusinessAllowed(false)
 		clear(grants)
 		store, a, registry = candidate, next, next.Tools
+		syncDiag(store.Path)
 		for _, warning := range store.Warnings {
 			fmt.Fprintln(errout, warning)
 		}

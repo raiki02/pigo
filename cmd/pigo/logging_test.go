@@ -83,10 +83,18 @@ func TestLogFileDefaultPathAndEvents(t *testing.T) {
 	if code != 0 || strings.Contains(diag, "Turn stopped:") {
 		t.Fatalf("exit %d: %s", code, diag)
 	}
+	sessions, err := filepath.Glob(filepath.Join(real, ".pigo", "sessions", "*.jsonl"))
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions: %v %v", sessions, err)
+	}
+	id := strings.TrimSuffix(filepath.Base(sessions[0]), ".jsonl")
 	logDir := filepath.Join(real, ".pigo", "logs")
-	logPath := filepath.Join(logDir, "pigo.log")
+	logPath := filepath.Join(logDir, id+".log")
 	if st, err := os.Stat(logDir); err != nil || st.Mode().Perm() != 0700 {
 		t.Fatalf("log dir mode: %v %v", st, err)
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "pigo.log")); !os.IsNotExist(err) {
+		t.Fatalf("shared pigo.log created with per-session logs: %v", err)
 	}
 	if st, err := os.Stat(logPath); err != nil || st.Mode().Perm() != 0600 {
 		t.Fatalf("log file mode: %v %v", st, err)
@@ -125,8 +133,86 @@ func TestLogFileDefaultPathAndEvents(t *testing.T) {
 	if startup["log_path"] != logPath {
 		t.Fatalf("log_path: %v want %v", startup["log_path"], logPath)
 	}
-	if startup["session_path"] == "" {
-		t.Fatalf("missing session_path: %+v", startup)
+	if startup["session_path"] != sessions[0] {
+		t.Fatalf("session_path: %v want %v", startup["session_path"], sessions[0])
+	}
+}
+
+func TestLogFilePerSessionOnSwitch(t *testing.T) {
+	dir := t.TempDir()
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := loggingModelServer(t)
+	var out, diag bytes.Buffer
+	code := run([]string{"-workdir", dir, "-base-url", server.URL, "-thinking", "disabled"},
+		strings.NewReader("hello\n/new\nagain\n/exit\n"), &out, &diag, func(key string) string {
+			if key == "DEEPSEEK_API_KEY" {
+				return "sk-test-secret-key"
+			}
+			return ""
+		}, nil)
+	if code != 0 || strings.Contains(diag.String(), "Turn stopped:") {
+		t.Fatalf("exit %d: %s", code, diag.String())
+	}
+	sessions, err := filepath.Glob(filepath.Join(real, ".pigo", "sessions", "*.jsonl"))
+	if err != nil || len(sessions) != 2 {
+		t.Fatalf("sessions: %v %v", sessions, err)
+	}
+	var firstLog, secondLog string
+	for _, session := range sessions {
+		id := strings.TrimSuffix(filepath.Base(session), ".jsonl")
+		path := filepath.Join(real, ".pigo", "logs", id+".log")
+		seen, _ := readLogEvents(t, path)
+		if seen["startup"] > 0 {
+			if seen["session.switch"] != 0 {
+				t.Fatalf("old session log received session.switch: %s %v", path, seen)
+			}
+			firstLog = path
+			continue
+		}
+		if seen["session.switch"] == 0 || seen["turn.begin"] == 0 || seen["turn.end"] == 0 {
+			t.Fatalf("new session log missing switch/turn events: %s %v", path, seen)
+		}
+		if seen["startup"] != 0 {
+			t.Fatalf("new session log received startup: %s %v", path, seen)
+		}
+		secondLog = path
+	}
+	if firstLog == "" || secondLog == "" {
+		t.Fatalf("expected two distinct session logs, got %q and %q", firstLog, secondLog)
+	}
+	seen, _ := readLogEvents(t, firstLog)
+	if seen["turn.begin"] == 0 || seen["turn.end"] == 0 {
+		t.Fatalf("first session log missing turn events: %v", seen)
+	}
+}
+
+func TestLogFileResumeAppendsSameSessionLog(t *testing.T) {
+	dir := t.TempDir()
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := loggingModelServer(t)
+	code, _, diag := runLoggingCLI(t, server, dir)
+	if code != 0 || strings.Contains(diag, "Turn stopped:") {
+		t.Fatalf("exit %d: %s", code, diag)
+	}
+	sessions, err := filepath.Glob(filepath.Join(real, ".pigo", "sessions", "*.jsonl"))
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions: %v %v", sessions, err)
+	}
+	id := strings.TrimSuffix(filepath.Base(sessions[0]), ".jsonl")
+	logPath := filepath.Join(real, ".pigo", "logs", id+".log")
+	code, _, diag = runLoggingCLI(t, server, dir, "-session", sessions[0])
+	if code != 0 || strings.Contains(diag, "Turn stopped:") {
+		t.Fatalf("resume exit %d: %s", code, diag)
+	}
+	seen, _ := readLogEvents(t, logPath)
+	if seen["startup"] != 2 || seen["turn.begin"] < 2 || seen["turn.end"] < 2 {
+		t.Fatalf("resumed session log not appended: %v", seen)
 	}
 }
 
