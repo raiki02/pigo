@@ -6,6 +6,9 @@
 /pigo
 /mcp.json
 
+# Local experiment measurements
+/measurements/
+
 # Binaries for programs and plugins
 *.exe
 *.exe~
