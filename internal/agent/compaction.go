@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"pigo/internal/deepseek"
+	"pigo/internal/eventlog"
 	"pigo/internal/session"
 )
 
@@ -241,12 +242,25 @@ func (a *Agent) compact(ctx context.Context, input *deepseek.Message, defs []dee
 	if a.CompactionEvent != nil {
 		a.CompactionEvent(event)
 	}
+	a.trace("info", "compaction.begin", map[string]any{
+		"before_bytes": beforeBudget.totalBytes(), "through_message": start,
+	})
 	requests := 0
 	defer func() {
 		event.State, event.Requests = "failure", requests
 		if result == nil {
 			event.State = "success"
 		}
+		level, ev := "info", "compaction.success"
+		f := map[string]any{
+			"before_bytes": event.BeforeBytes, "after_bytes": event.AfterBytes,
+			"covered_messages": event.CoveredMessages, "through_message": event.ThroughMessage, "requests": requests,
+		}
+		if result != nil {
+			level, ev = "error", "compaction.failure"
+			f["error"] = eventlog.Truncate(result.Error(), eventlog.MaxErrorBytes)
+		}
+		a.trace(level, ev, f)
 		if a.CompactionEvent != nil {
 			a.CompactionEvent(event)
 		}
@@ -374,6 +388,9 @@ func (a *Agent) autoCompact(ctx context.Context, input *deepseek.Message, defs [
 		a.compactFailures++
 		if a.compactFailures == maxCompactFailures && a.CompactionEvent != nil {
 			a.CompactionEvent(CompactionEvent{State: "circuit_open"})
+		}
+		if a.compactFailures == maxCompactFailures {
+			a.trace("warn", "compaction.circuit_open", map[string]any{"failures": a.compactFailures})
 		}
 	}
 	return view, err

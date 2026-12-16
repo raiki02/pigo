@@ -21,6 +21,7 @@ type Config struct {
 	ShowThinking                             bool
 	APIKey                                   string `json:"-"`
 	MCPConfig                                string
+	LogFile                                  string      `json:"-"`
 	MCPServers                               []MCPServer `json:"-"`
 	Yes                                      bool
 	MaxSteps                                 int
@@ -43,6 +44,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	f.StringVar(&c.Workdir, "workdir", ".", "project directory")
 	f.StringVar(&c.MCPConfig, "mcp-config", "", "single MCP config file (relative to startup CWD); default workdir/mcp.json")
+	f.StringVar(&c.LogFile, "log-file", "", "diagnostic log file (default workdir/.pigo/logs/pigo.log; 'off' disables)")
 	f.StringVar(&c.Prompt, "prompt", "", "single prompt")
 	f.StringVar(&c.Session, "session", "", "resume JSONL session")
 	f.StringVar(&c.Mode, "mode", "auto", "session mode: auto|plan|execute (not tool authorization)")
@@ -54,9 +56,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	f.StringVar(&permissionFile, "permissions", "", "explicit trusted permission rules JSON file")
 	f.StringVar(&c.Permissions.Mode, "permission-mode", "default", "default|acceptEdits|dontAsk|bypassPermissions")
 	f.BoolVar(&c.Yes, "yes", false, "alias for -permission-mode bypassPermissions")
-	f.IntVar(&c.MaxSteps, "max-steps", 20, "requests per turn")
+	f.IntVar(&c.MaxSteps, "max-steps", 40, "requests per turn")
 	f.IntVar(&c.MaxSubagents, "max-subagents", 4, "maximum agents per delegation (1..8)")
-	f.IntVar(&c.SubagentMaxSteps, "subagent-max-steps", 10, "model requests per child (1..50)")
+	f.IntVar(&c.SubagentMaxSteps, "subagent-max-steps", 40, "model requests per child (1..50)")
 	f.BoolVar(&c.AutoCompact, "auto-compact", true, "automatically compact context before requests")
 	f.IntVar(&c.CompactTrigger, "compact-trigger", 786432, "compaction trigger bytes (messages JSON plus tools JSON)")
 	f.IntVar(&c.CompactTarget, "compact-target", 524288, "compaction target bytes (messages JSON plus tools JSON)")
@@ -107,6 +109,17 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	st, err := os.Stat(c.Workdir)
 	if err != nil || !st.IsDir() {
 		return c, errors.New("workdir must be a directory")
+	}
+	switch c.LogFile {
+	case "off":
+		c.LogFile = ""
+	case "":
+		c.LogFile = filepath.Join(c.Workdir, ".pigo", "logs", "pigo.log")
+	default:
+		c.LogFile, err = filepath.Abs(c.LogFile)
+		if err != nil {
+			return c, errors.New("log-file: cannot resolve path")
+		}
 	}
 	var explicit, hasRules, hasMode bool
 	f.Visit(func(v *flag.Flag) {

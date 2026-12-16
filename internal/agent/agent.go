@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"pigo/internal/deepseek"
+	"pigo/internal/eventlog"
 	"pigo/internal/session"
 	"pigo/internal/skill"
 	"pigo/internal/tools"
@@ -38,6 +40,11 @@ type Log interface {
 	AppendWorkflow(session.Workflow) error
 	PlanText(session.PlanReference) (string, error)
 }
+
+// TraceFunc receives structured local diagnostic events. Implementations must
+// be safe for concurrent use; nil is a no-op.
+type TraceFunc func(level, event string, fields map[string]any)
+
 type Agent struct {
 	Model           Model
 	Tools           *tools.Registry
@@ -52,8 +59,50 @@ type Agent struct {
 	CompactionEvent func(CompactionEvent)
 	TurnStoppedHook TurnStoppedHook // optional trusted Go callback; nil by default
 	Subagents       *Dispatcher
+	Trace           TraceFunc // optional local diagnostic sink; never feeds model context
 	mode            session.Mode
 	compactFailures int
+}
+
+func (a *Agent) trace(level, event string, fields map[string]any) {
+	if a.Trace != nil {
+		a.Trace(level, event, fields)
+	}
+}
+
+func toolCallNames(calls []deepseek.ToolCall) []string {
+	names := make([]string, len(calls))
+	for i, c := range calls {
+		names[i] = c.Function.Name
+	}
+	return names
+}
+
+func (a *Agent) traceToolResult(step int, c deepseek.ToolCall, result string, elapsed time.Duration) {
+	o := tools.Inspect(result)
+	f := map[string]any{
+		"step": step, "name": c.Function.Name, "id": c.ID, "failed": o.Failed(),
+		"bytes": len(result), "duration_ms": elapsed.Milliseconds(),
+	}
+	if o.Code != "" {
+		f["code"] = o.Code
+	}
+	if o.Status != "" {
+		f["status"] = o.Status
+	}
+	if o.Error != "" {
+		f["error"] = eventlog.Truncate(o.Error, 1024)
+	}
+	if o.ExitCode != 0 {
+		f["exit_code"] = o.ExitCode
+	}
+	if o.TimedOut {
+		f["timed_out"] = true
+	}
+	if o.Canceled {
+		f["canceled"] = true
+	}
+	a.trace("info", "tool.result", f)
 }
 
 func New(model Model, registry *tools.Registry, store *session.Store, maxSteps int, options ...CompactionOptions) (*Agent, error) {
@@ -188,7 +237,18 @@ func (a *Agent) append(m deepseek.Message) error {
 	}
 	return nil
 }
-func (a *Agent) RunTurn(ctx context.Context, input string) error {
+func (a *Agent) RunTurn(ctx context.Context, input string) (runErr error) {
+	started := time.Now()
+	taskID := 0
+	defer func() {
+		level := "info"
+		f := map[string]any{"task_id": taskID, "duration_ms": time.Since(started).Milliseconds()}
+		if runErr != nil {
+			level = "error"
+			f["error"] = eventlog.Truncate(runErr.Error(), eventlog.MaxErrorBytes)
+		}
+		a.trace(level, "turn.end", f)
+	}()
 	a.Tools.SetBusinessAllowed(false)
 	if len(input) > MaxInput || !utf8.ValidString(input) {
 		return errors.New("input exceeds 64 KiB or is not UTF-8")
@@ -212,6 +272,11 @@ func (a *Agent) RunTurn(ctx context.Context, input string) error {
 		w.TaskID = old.TaskID + 1
 	}
 	w.Phase = startPhase(w.Mode)
+	taskID = w.TaskID
+	a.trace("info", "turn.begin", map[string]any{
+		"task_id": w.TaskID, "mode": string(w.Mode), "phase": string(w.Phase),
+		"history_messages": w.UserMessage, "input_bytes": len(input),
+	})
 	// One independent snapshot for this task: budget, control, Stream and
 	// response validation all reuse it throughout the loop.
 	defs := a.workflowDefinitions(w)
@@ -272,24 +337,49 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 			}
 		}
 		prepared = nil
+		mb, _ := serializedBudget(messages, defs)
+		a.trace("info", "model.request", map[string]any{
+			"step": step, "task_id": w.TaskID, "messages": len(messages),
+			"messages_bytes": mb.totalBytes(), "tools": len(defs), "thinking": a.Thinking,
+		})
+		started := time.Now()
 		response, err := a.streamRequest(ctx, messages, defs)
+		elapsed := time.Since(started).Milliseconds()
 		if canceled := ctx.Err(); canceled != nil {
 			return canceled
 		}
 		if err != nil {
+			a.trace("error", "model.error", map[string]any{
+				"step": step, "error": eventlog.Truncate(err.Error(), eventlog.MaxErrorBytes), "duration_ms": elapsed,
+			})
 			if step+1 >= steps {
+				a.trace("warn", "model.retry", map[string]any{"step": step, "attempt": retries + 1, "reason": "step_budget_exhausted"})
 				return err
 			}
 			var temporary *deepseek.TransientError
 			switch {
 			case errors.As(err, &temporary) && retries < 2:
-				if err := waitForRetry(ctx, temporary, retries); err != nil {
-					return err
+				delay := max((250*time.Millisecond)<<retries, temporary.RetryAfter)
+				if delay > 5*time.Second {
+					a.trace("warn", "model.retry", map[string]any{
+						"step": step, "attempt": retries + 1, "status": temporary.Status,
+						"retry_after_ms": temporary.RetryAfter.Milliseconds(), "reason": "retry_after_too_long",
+					})
+					return temporary
 				}
+				if werr := waitForRetry(ctx, temporary, retries); werr != nil {
+					return werr
+				}
+				a.trace("warn", "model.retry", map[string]any{
+					"step": step, "attempt": retries + 1, "status": temporary.Status, "wait_ms": delay.Milliseconds(),
+				})
 				retries++
 				prepared = messages
 				continue
 			case errors.Is(err, deepseek.ErrContextLength) && !reactiveUsed && a.canCompact():
+				a.trace("warn", "context.reactive", map[string]any{
+					"step": step, "error": eventlog.Truncate(err.Error(), eventlog.MaxErrorBytes),
+				})
 				reactiveUsed = true
 				prepared, err = a.reactiveContext(ctx, w, messages, defs)
 				if err != nil {
@@ -301,7 +391,15 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 			}
 		}
 		retries = 0
+		a.trace("info", "model.response", map[string]any{
+			"step": step, "finish_reason": response.FinishReason,
+			"content_bytes": len(response.Message.Content), "reasoning_bytes": len(response.Message.ReasoningContent),
+			"tool_calls": toolCallNames(response.Message.ToolCalls), "duration_ms": elapsed,
+		})
 		if err = deepseek.ValidateResponse(response, defs); err != nil {
+			a.trace("error", "model.invalid_response", map[string]any{
+				"step": step, "error": eventlog.Truncate(err.Error(), eventlog.MaxErrorBytes),
+			})
 			return err
 		}
 		if response.Message.ToolCallID != "" {
@@ -310,6 +408,15 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 		// Only well-framed calls can be persisted. A semantic failure rejects
 		// the whole batch but returns one correction per ID for the next turn.
 		proposal, rejected := a.preflight(response.Message.ToolCalls)
+		if rejected != nil {
+			errs := make([]string, 0, len(rejected))
+			for _, r := range rejected {
+				if r != "" {
+					errs = append(errs, eventlog.Truncate(r, 512))
+				}
+			}
+			a.trace("warn", "tool.preflight_rejected", map[string]any{"step": step, "count": len(errs), "errors": errs})
+		}
 		if response.FinishReason == "stop" && w.Phase == session.PhasePlanning &&
 			(!utf8.ValidString(response.Message.Content) || strings.TrimSpace(response.Message.Content) == "") {
 			return errors.New("planning stop requires a nonempty UTF-8 plan")
@@ -335,6 +442,10 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 			if err := a.appendWorkflow(w); err != nil {
 				return err
 			}
+			a.trace("info", "workflow.stop", map[string]any{
+				"task_id": w.TaskID, "stopped_phase": string(phase),
+				"message_count": assistantIndex + 1, "content_bytes": len(response.Message.Content),
+			})
 			stopCommitted = true
 			return a.notifyTurnStopped(ctx, w.TaskID, phase, response.Message)
 		}
@@ -357,11 +468,19 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 			if err := a.appendWorkflow(w); err != nil {
 				return err
 			}
+			a.trace("info", "workflow.awaiting_approval", map[string]any{
+				"task_id": w.TaskID, "plan_bytes": len(c.Function.Arguments),
+			})
 			return ctx.Err() // A pause, not a fabricated stop/request.
 		}
 		// Finish the entire persisted batch before evaluating context growth.
 		// Cancellation still gets paired explicit results; disk failure stops.
 		for i, c := range response.Message.ToolCalls {
+			callStart := time.Now()
+			a.trace("info", "tool.call", map[string]any{
+				"step": step, "name": c.Function.Name, "id": c.ID,
+				"args_bytes": len(c.Function.Arguments), "args_preview": eventlog.Truncate(c.Function.Arguments, 400),
+			})
 			var result string
 			if ctx.Err() != nil {
 				a.Tools.SetBusinessAllowed(false)
@@ -377,6 +496,7 @@ func (a *Agent) runWorkflow(ctx context.Context, w session.Workflow, defs []deep
 					a.Tools.SetBusinessAllowed(false)
 				}
 			}
+			a.traceToolResult(step, c, result, time.Since(callStart))
 			if err = a.append(deepseek.Message{Role: "tool", ToolCallID: c.ID, Content: result}); err != nil {
 				return err
 			}

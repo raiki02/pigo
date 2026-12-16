@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"reflect"
@@ -20,6 +21,7 @@ import (
 	"pigo/internal/agent"
 	"pigo/internal/config"
 	"pigo/internal/deepseek"
+	"pigo/internal/eventlog"
 	"pigo/internal/mcp"
 	"pigo/internal/session"
 	"pigo/internal/tools"
@@ -145,7 +147,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprintln(out, "Pigo: -workdir DIR -prompt TEXT -session FILE -mode auto|plan|execute -model NAME "+
 			"-thinking enabled|disabled -show-thinking=true -base-url URL -yes -max-steps N "+
-			"-max-subagents 4 -subagent-max-steps 10 -request-timeout 120s -bash-timeout 60s")
+			"-max-subagents 4 -subagent-max-steps 10 -request-timeout 120s -bash-timeout 60s -log-file FILE")
 		fmt.Fprintln(out, "-thinking defaults to DEEPSEEK_THINKING or enabled; -show-thinking=false hides stderr reasoning only, not persistence or API forwarding. Summary requests use thinking disabled.")
 		fmt.Fprintln(out, permissionHelp)
 		fmt.Fprintln(out, workflowHelp)
@@ -159,6 +161,32 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		fmt.Fprintln(errout, err)
 		return 2
 	}
+	var diag *eventlog.Logger
+	if c.LogFile != "" {
+		l, logErr := eventlog.Open(c.LogFile, eventlog.DefaultMaxBytes, c.APIKey)
+		if logErr != nil {
+			fmt.Fprintln(errout, "Log disabled:", boundedTerminalString(logErr.Error()))
+		} else {
+			diag = l
+			defer diag.Close()
+		}
+	}
+	trace := func(component string) agent.TraceFunc {
+		return func(level, event string, fields map[string]any) {
+			if diag == nil {
+				return
+			}
+			merged := make(map[string]any, len(fields)+1)
+			for k, v := range fields {
+				merged[k] = v
+			}
+			if _, ok := merged["component"]; !ok {
+				merged["component"] = component
+			}
+			diag.Log(level, event, merged)
+		}
+	}
+	logEvent := trace("main")
 	store, err := session.Open(c.Session, c.Workdir, c.Model)
 	if err != nil {
 		fmt.Fprintln(errout, err)
@@ -169,6 +197,19 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		fmt.Fprintln(errout, w)
 	}
 	fmt.Fprintln(errout, "Session:", store.Path)
+	logEvent("info", "startup", map[string]any{
+		"workdir": c.Workdir, "model": store.Metadata.Model, "base_url": urlHostOnly(c.BaseURL),
+		"mode": c.Mode, "thinking": c.Thinking, "permission_mode": c.Permissions.Mode,
+		"max_steps": c.MaxSteps, "max_subagents": c.MaxSubagents, "subagent_max_steps": c.SubagentMaxSteps,
+		"request_timeout_ms": c.RequestTimeout.Milliseconds(), "bash_timeout_ms": c.BashTimeout.Milliseconds(),
+		"auto_compact": c.AutoCompact, "compact_trigger_bytes": c.CompactTrigger, "compact_target_bytes": c.CompactTarget,
+		"mcp_servers": len(c.MCPServers), "permission_rules": len(c.Permissions.Rules),
+		"session_path": store.Path, "log_path": c.LogFile,
+	})
+	logEvent("info", "session.open", map[string]any{"path": store.Path, "warnings": len(store.Warnings)})
+	for _, w := range store.Warnings {
+		logEvent("warn", "session.warning", map[string]any{"text": w})
+	}
 	root, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
 	state := &signalState{rootCancel: rootCancel}
@@ -202,7 +243,9 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			err := lifecycles[i].Close(closeCtx)
 			cancel()
 			if err != nil {
-				fmt.Fprintln(errout, "MCP cleanup warning:", mcpFailureCategory(err, "cleanup_failed"))
+				category := mcpFailureCategory(err, "cleanup_failed")
+				fmt.Fprintln(errout, "MCP cleanup warning:", category)
+				logEvent("warn", "mcp.cleanup_warning", map[string]any{"category": category})
 			}
 		}
 	}()
@@ -214,6 +257,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		remote := factory(server)
 		if remote == nil || reflect.ValueOf(remote).Kind() == reflect.Ptr && reflect.ValueOf(remote).IsNil() {
 			fmt.Fprintln(errout, "MCP initialization stopped: initialization_failed")
+			logEvent("error", "mcp.init_failed", map[string]any{"server": server.ID, "category": "initialization_failed"})
 			return 1
 		}
 		// Register cleanup before Initialize: failed discovery may own a session.
@@ -226,7 +270,9 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			err = root.Err()
 		}
 		if err != nil {
-			fmt.Fprintln(errout, "MCP initialization stopped:", mcpFailureCategory(err, "initialization_failed"))
+			category := mcpFailureCategory(err, "initialization_failed")
+			fmt.Fprintln(errout, "MCP initialization stopped:", category)
+			logEvent("error", "mcp.init_failed", map[string]any{"server": server.ID, "category": category})
 			return 1
 		}
 		remotes = append(remotes, remote)
@@ -242,18 +288,30 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			return nil, err
 		}
 		confirm := func(ctx context.Context, req tools.PermissionRequest) bool {
-			if c.Prompt != "" {
-				return false
+			logEvent("info", "permission.request", map[string]any{
+				"tool": req.Call.Function.Name, "target": req.Target, "reason": req.Reason, "can_remember": req.CanRemember,
+			})
+			allowed := false
+			if c.Prompt == "" {
+				displayMu.Lock()
+				allowed = grants.confirm(ctx, input, errout, registry, req)
+				displayMu.Unlock()
 			}
-			displayMu.Lock()
-			defer displayMu.Unlock()
-			return grants.confirm(ctx, input, errout, registry, req)
+			logEvent("info", "permission.result", map[string]any{
+				"tool": req.Call.Function.Name, "target": req.Target, "allowed": allowed,
+			})
+			return allowed
 		}
 		if err := registry.ConfigurePermissions(c.Permissions, confirm); err != nil {
 			return nil, err
 		}
 		if err := registry.SetRemote(remotes...); err != nil {
 			return nil, errors.New("MCP initialization stopped: invalid_metadata")
+		}
+		if diag != nil && c.LogFile != "" {
+			if err := registry.ProtectFile(c.LogFile); err != nil {
+				return nil, errors.New("log file protection failed")
+			}
 		}
 		client, err := deepseek.NewClient(c.BaseURL, c.APIKey, store.Metadata.Model, c.RequestTimeout)
 		if err != nil {
@@ -272,9 +330,11 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			return nil, err
 		}
 		a.Thinking = c.Thinking
+		a.Trace = trace("main")
 		a.Subagents = &agent.Dispatcher{
 			Model: client, Parent: registry, MaxSteps: c.SubagentMaxSteps,
 			MaxParallel: c.MaxSubagents, Thinking: c.Thinking,
+			Trace: trace("dispatcher"),
 			Event: func(event agent.SubagentEvent) {
 				displayMu.Lock()
 				defer displayMu.Unlock()
@@ -359,6 +419,7 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 			fmt.Fprintln(errout, warning)
 		}
 		fmt.Fprintln(errout, "Session:", boundedTerminalString(store.Path))
+		logEvent("info", "session.switch", map[string]any{"path": store.Path, "warnings": len(store.Warnings)})
 		return false, nil
 	}
 	pauseNotice := func() error {
@@ -592,6 +653,15 @@ func sameSessionFile(left, right string) bool {
 	}
 	r, err := os.Stat(right)
 	return err == nil && os.SameFile(l, r)
+}
+
+// urlHostOnly keeps startup diagnostics free of any path, query or userinfo.
+func urlHostOnly(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 const navigationHelp = `/new starts an independent session; /list lists default sessions with first user previews (* marks current).

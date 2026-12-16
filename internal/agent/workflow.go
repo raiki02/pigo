@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"pigo/internal/deepseek"
+	"pigo/internal/eventlog"
 	"pigo/internal/session"
 	"pigo/internal/tools"
 )
@@ -146,12 +147,21 @@ func (a *Agent) cancelAwaiting() error {
 
 // ExecutePlan approves only the current persisted plan. It neither adds a user
 // task nor changes that task's mode snapshot or the subsequent mode preference.
-func (a *Agent) ExecutePlan(ctx context.Context) error {
+func (a *Agent) ExecutePlan(ctx context.Context) (err error) {
 	a.Tools.SetBusinessAllowed(false)
 	w := a.Store.LatestWorkflow()
 	if w == nil || w.Phase != session.PhaseAwaitingApproval || w.Plan == nil {
 		return errors.New("no current plan awaiting approval")
 	}
+	taskID := w.TaskID
+	a.trace("info", "plan.execute", map[string]any{"task_id": taskID})
+	defer func() {
+		if err != nil {
+			a.trace("error", "plan.execute_error", map[string]any{
+				"task_id": taskID, "error": eventlog.Truncate(err.Error(), eventlog.MaxErrorBytes),
+			})
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		w.Phase = session.PhaseCanceled
 		if diskErr := a.appendWorkflow(*w); diskErr != nil {

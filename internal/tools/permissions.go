@@ -185,8 +185,8 @@ func (r *Registry) localTarget(name string, a args) (permissionTarget, error) {
 	if real == p.File {
 		return t, errProtectedPolicy
 	}
-	t.sensitive = real == p.MCPFile || real == r.sessionPath
-	if p.FileInfo != nil || p.MCPInfo != nil || r.sessionInfo != nil {
+	t.sensitive = real == p.MCPFile
+	if p.FileInfo != nil || p.MCPInfo != nil || len(r.protected) > 0 {
 		st, err := os.Stat(real)
 		if err != nil && !os.IsNotExist(err) {
 			return t, err
@@ -195,7 +195,12 @@ func (r *Registry) localTarget(name string, a args) (permissionTarget, error) {
 		if same(p.FileInfo) {
 			return t, errProtectedPolicy
 		}
-		t.sensitive = t.sensitive || same(p.MCPInfo) || same(r.sessionInfo)
+		t.sensitive = t.sensitive || same(p.MCPInfo)
+		for _, pf := range r.protected {
+			if real == pf.path || same(pf.info) {
+				t.sensitive = true
+			}
+		}
 	}
 	return t, nil
 }

@@ -42,6 +42,7 @@ func retryRead(ctx context.Context, read func() (any, error)) (any, error) {
 // subprocess output or untrusted MCP text.
 type Outcome struct {
 	Error    string `json:"error"`
+	Code     string `json:"code"`
 	Status   string `json:"status"`
 	IsError  bool   `json:"isError"`
 	ExitCode int    `json:"exit_code"`

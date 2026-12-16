@@ -424,10 +424,25 @@ MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远
 | `-request-timeout` | 每次模型请求总超时 `120s` |
 | `-bash-timeout` | 默认 `60s`，最大 `300s`；工具可指定 1–300 秒覆盖值 |
 | `-mcp-config` | 默认真实 workdir 下的 `mcp.json`；显式相对路径按启动 CWD 解析，缺失报错 |
+| `-log-file` | 默认 `<真实 workdir>/.pigo/logs/pigo.log`（JSONL 诊断日志；目录 0700、文件 0600，超过 8 MiB 轮转为 `pigo.log.1`）；`off` 关闭；显式相对路径按启动 CWD 解析；日志文件不可被 `write`/`edit` 修改 |
 
 API Key 只从 `DEEPSEEK_API_KEY` 读取，不写入会话。普通参数 flag 优先于环境变量；会话恢复的模型以会话元数据为准。使用 `-h` 查看简要帮助。
 
 API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送配置的 thinking（默认 `enabled`），摘要固定 `disabled`。模型名称、thinking 和工具调用等字段支持以 DeepSeek 实际服务端及账号为准，可用 `-model` 指定支持的模型；不自动切换模型或思考模式；仅对前述可恢复的 HTTP 错误重试。本次不新增 `reasoning_effort` 参数。仅允许 HTTPS；loopback HTTP 用于本地测试，客户端拒绝 HTTP 重定向。
+
+## 诊断日志
+
+默认将运行期的模型行为与错误事件追加到 `<真实 workdir>/.pigo/logs/pigo.log`（JSON Lines，一行一个 JSON 对象；目录 0700、文件 0600；约 8 MiB 时轮转为 `pigo.log.1`，rename 失败继续追加原文件）。`-log-file PATH` 可改路径（相对路径按启动 CWD 解析），`-log-file off` 完全关闭且不创建目录/文件。启动时日志无法打开会打印 `Log disabled: ...` 并继续运行；运行期写入失败会静默禁用日志，不影响任务与退出码。
+
+每行固定包含 `time`、`level`（`info`/`warn`/`error`）、`event`、`component`（`main`、`dispatcher` 或子 Agent 的 `child:<name>`）及事件字段。覆盖事件：
+
+- 启动与会话：`startup`（workdir、model、base_url 仅 `scheme://host`、模式、权限模式、限额、会话/日志路径等，不含 API Key）、`session.open`、`session.warning`、`session.switch`。
+- 任务与模型：`turn.begin`、`turn.end`（`error` 字段为原始错误文本）、`model.request`、`model.response`（finish_reason、字节数、工具调用名、耗时）、`model.error`、`model.retry`、`context.reactive`、`model.invalid_response`、`workflow.stop`、`workflow.awaiting_approval`、`plan.execute`、`plan.execute_error`。
+- 工具与授权：`tool.call`（参数只记有界预览）、`tool.result`（failed/code/status/error 摘要/exit/timeout/字节数/耗时）、`tool.preflight_rejected`、`permission.request`、`permission.result`、`mcp.init_failed`、`mcp.cleanup_warning`。
+- 压缩：`compaction.begin`、`compaction.success`、`compaction.failure`（含原始错误文本）、`compaction.circuit_open`。
+- 子 Agent：`subagent.dispatch`、`subagent.dispatch_done`、`subagent.begin`、`subagent.end`。`subagent.end` 同时记录返回给父 Agent 的本地分类 `error_category`（如 `model_failed`）与原始错误文本 `error`（如 `maximum model requests reached (10)`、`unknown tool call: ...`、`HTTP 400`），用于定位兜底分类的真实原因；原始文本只写本地日志，不透传回模型上下文，`subagentResult.Error` 语义不变。
+
+隐私与边界：日志不记录完整消息正文、reasoning、完整工具参数或完整工具结果，只记长度、名称、计数与截断预览；`error` 截断上限 4 KiB、其它字符串 16 KiB，按 UTF-8 边界截断；HTTP 错误响应体仍不记录；`DEEPSEEK_API_KEY` 作为 secret 在所有日志字符串中防御性替换为 `[redacted]`。默认日志位于 `.pigo/` 下（已被文件工具写入硬限制），启动时还会通过受保护文件列表禁止 `write`/`edit` 修改日志文件（自定义路径同样生效，并标记为敏感文件强制确认）。日志与会话同属敏感本地数据，需按敏感文件保护，`.gitignore` 已排除项目根部 `.pigo/`。日志不进入模型上下文、不写入会话 JSONL，不影响 stderr/stdout 展示与既有会话格式。
 
 ## 工具与限制
 

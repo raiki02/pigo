@@ -84,14 +84,18 @@ type PendingOperation struct {
 	Fingerprint string
 }
 
+type protectedFile struct {
+	path string
+	info os.FileInfo
+}
+
 type Registry struct {
 	Workdir         string
 	BashTimeout     time.Duration
 	Authorize       Authorize
 	permissions     config.Permissions
 	confirm         Confirm
-	sessionPath     string
-	sessionInfo     os.FileInfo
+	protected       []protectedFile
 	businessAllowed bool
 	planningAllowed bool
 	remoteDefs      []deepseek.ToolDefinition
@@ -147,7 +151,7 @@ func (r *Registry) SubRegistry(allow []string) (*Registry, error) {
 	}
 	out := &Registry{
 		Workdir: r.Workdir, BashTimeout: r.BashTimeout, Authorize: r.Authorize,
-		sessionPath: r.sessionPath, sessionInfo: r.sessionInfo,
+		protected:   append([]protectedFile(nil), r.protected...),
 		permissions: r.permissions, confirm: r.confirm,
 		remoteVersion: r.remoteVersion, allow: map[string]bool{}, remoteTools: map[string]remoteRoute{},
 	}
@@ -366,8 +370,7 @@ func (r *Registry) checkBusinessAllowed(name string) error {
 	return nil
 }
 
-// ProtectSession protects the opened session from write/edit, including hardlinks.
-func (r *Registry) ProtectSession(path string) error {
+func (r *Registry) protect(path, kind string) error {
 	p, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -381,11 +384,18 @@ func (r *Registry) ProtectSession(path string) error {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("session is not a regular file")
+		return errors.New(kind + " is not a regular file")
 	}
-	r.sessionPath, r.sessionInfo = p, info
+	r.protected = append(r.protected, protectedFile{p, info})
 	return nil
 }
+
+// ProtectSession protects the opened session from write/edit, including hardlinks.
+func (r *Registry) ProtectSession(path string) error { return r.protect(path, "session") }
+
+// ProtectFile protects an additional trusted local file, such as the
+// diagnostic log, from write/edit, including hardlinks.
+func (r *Registry) ProtectFile(path string) error { return r.protect(path, "log") }
 func Definitions() []deepseek.ToolDefinition {
 	specs := []struct{ name, desc, properties, required string }{
 		{"read", "Read a workspace text file; offset starts at 1", `"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}`, `"path"`},
@@ -683,16 +693,18 @@ func (r *Registry) path(raw string, writing bool) (string, error) {
 	if writing && (inside(filepath.Join(r.Workdir, ".pigo"), p) || inside(filepath.Join(r.Workdir, ".pigo"), real)) {
 		return "", errors.New("session directory is protected")
 	}
-	if writing && r.sessionInfo != nil {
-		if real == r.sessionPath {
-			return "", errors.New("session file is protected")
-		}
-		info, e := os.Stat(real)
-		if e != nil && !os.IsNotExist(e) {
-			return "", e
-		}
-		if e == nil && os.SameFile(r.sessionInfo, info) {
-			return "", errors.New("session file is protected")
+	if writing {
+		for _, pf := range r.protected {
+			if real == pf.path {
+				return "", errors.New("protected file")
+			}
+			info, e := os.Stat(real)
+			if e != nil && !os.IsNotExist(e) {
+				return "", e
+			}
+			if e == nil && os.SameFile(pf.info, info) {
+				return "", errors.New("protected file")
+			}
 		}
 	}
 	return real, nil

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"pigo/internal/deepseek"
+	"pigo/internal/eventlog"
 	"pigo/internal/session"
 	"pigo/internal/tools"
 )
@@ -29,7 +31,14 @@ type Dispatcher struct {
 	MaxParallel int
 	Thinking    string
 	Event       func(SubagentEvent)
+	Trace       TraceFunc // optional local diagnostic sink; never feeds model context
 	eventMu     sync.Mutex
+}
+
+func (d *Dispatcher) trace(level, event string, fields map[string]any) {
+	if d.Trace != nil {
+		d.Trace(level, event, fields)
+	}
 }
 
 type subagentResult struct {
@@ -89,6 +98,15 @@ func (d *Dispatcher) Dispatch(ctx context.Context, raw string) string {
 	if err != nil {
 		return tools.ErrorResult(err)
 	}
+	summaries := make([]map[string]any, 0, len(args.Agents))
+	for _, spec := range args.Agents {
+		summaries = append(summaries, map[string]any{
+			"name": spec.Name, "role": string(spec.Role), "prompt_bytes": len(spec.Prompt),
+		})
+	}
+	d.trace("info", "subagent.dispatch", map[string]any{
+		"task_bytes": len(args.Task), "count": len(args.Agents), "max_parallel": d.MaxParallel, "agents": summaries,
+	})
 	views := make([]*tools.Registry, len(args.Agents))
 	auth := d.Parent.Authorize
 	authGate := make(chan struct{}, 1)
@@ -118,14 +136,34 @@ func (d *Dispatcher) Dispatch(ctx context.Context, raw string) string {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				results[i] = subagentResult{Name: spec.Name, Role: string(spec.Role), Status: "canceled", Error: subagentErrorCategory(ctx.Err())}
+				category := subagentErrorCategory(ctx.Err())
+				results[i] = subagentResult{Name: spec.Name, Role: string(spec.Role), Status: "canceled", Error: category}
+				d.trace("error", "subagent.end", map[string]any{
+					"name": spec.Name, "role": string(spec.Role), "status": "canceled",
+					"error_category": category, "error": eventlog.Truncate(ctx.Err().Error(), eventlog.MaxErrorBytes),
+				})
 				return
 			}
 			results[i] = d.runOne(ctx, views[i], spec)
 		}(i, spec)
 	}
 	wg.Wait()
-	return mergeResults(args.Task, results)
+	merged := mergeResults(args.Task, results)
+	completed, failed, canceled := 0, 0, 0
+	for _, r := range results {
+		switch r.Status {
+		case "completed":
+			completed++
+		case "canceled":
+			canceled++
+		default:
+			failed++
+		}
+	}
+	d.trace("info", "subagent.dispatch_done", map[string]any{
+		"completed": completed, "failed": failed, "canceled": canceled, "result_bytes": len(merged),
+	})
+	return merged
 }
 
 func (d *Dispatcher) emit(event SubagentEvent) {
@@ -140,25 +178,53 @@ func (d *Dispatcher) runOne(parent context.Context, registry *tools.Registry, sp
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer registry.SetBusinessAllowed(false)
+	started := time.Now()
+	detail := ""
 	result = subagentResult{Name: spec.Name, Role: string(spec.Role), Status: "failed"}
+	d.trace("info", "subagent.begin", map[string]any{"name": spec.Name, "role": string(spec.Role), "prompt_bytes": len(spec.Prompt)})
 	d.emit(SubagentEvent{State: "begin", Name: spec.Name, Role: spec.Role})
 	defer func() {
 		state := "failure"
+		level := "error"
 		if result.Status == "completed" {
 			state = "success"
+			level = "info"
 		}
+		f := map[string]any{
+			"name": result.Name, "role": result.Role, "status": result.Status,
+			"error_category": result.Error, "report_bytes": len(result.Content),
+			"duration_ms": time.Since(started).Milliseconds(),
+		}
+		if detail != "" {
+			f["error"] = eventlog.Truncate(detail, eventlog.MaxErrorBytes)
+		}
+		d.trace(level, "subagent.end", f)
 		d.emit(SubagentEvent{State: state, Name: spec.Name, Role: spec.Role})
 	}()
 	if err := ctx.Err(); err != nil {
+		detail = err.Error()
 		result.Status, result.Error = "canceled", subagentErrorCategory(err)
 		return result
 	}
 	child, err := newChildAgent(d.Model, registry, spec, d.MaxSteps, d.Thinking)
 	if err != nil {
+		detail = err.Error()
 		result.Error = "initialization_failed"
 		return result
 	}
+	if d.Trace != nil {
+		name := spec.Name
+		child.Trace = func(level, event string, fields map[string]any) {
+			merged := make(map[string]any, len(fields)+1)
+			for k, v := range fields {
+				merged[k] = v
+			}
+			merged["component"] = "child:" + name
+			d.Trace(level, event, merged)
+		}
+	}
 	if err := child.RunTurn(ctx, spec.Prompt); err != nil {
+		detail = err.Error() // raw error stays in the local diagnostic log only
 		result.Error = subagentErrorCategory(err)
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			result.Status = "canceled"
@@ -169,6 +235,7 @@ func (d *Dispatcher) runOne(parent context.Context, registry *tools.Registry, sp
 	w := child.LatestWorkflow()
 	if w == nil || w.Phase != session.PhaseFinished || len(history) == 0 ||
 		history[len(history)-1].Role != "assistant" || len(history[len(history)-1].ToolCalls) != 0 {
+		detail = "invalid_final_report"
 		result.Error = "invalid_final_report"
 		return result
 	}
@@ -238,7 +305,7 @@ func subagentErrorCategory(err error) string {
 }
 
 func newChildAgent(model Model, registry *tools.Registry, spec tools.AgentSpec, maxSteps int, thinking string) (*Agent, error) {
-	if model == nil || registry == nil || maxSteps < 1 || maxSteps > 50 {
+	if model == nil || registry == nil || maxSteps < 1 {
 		return nil, errors.New("invalid child configuration")
 	}
 	if thinking == "" {
