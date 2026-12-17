@@ -11,7 +11,7 @@ import (
 
 const permissionHelp = `-permission-mode default|acceptEdits|dontAsk|bypassPermissions (independent of -mode)
 -permissions FILE reads trusted JSON arrays deny/ask/allow; no automatic project grants.
-Default: ordinary local reads and delegation are allowed; edits, bash and MCP calls ask.
+Default: ordinary local reads/search (read/ls/glob/grep) and delegation are allowed; edits, bash and MCP calls ask.
 acceptEdits accepts ordinary local edits. dontAsk and -prompt reject unresolved prompts.
 -yes = bypassPermissions; never overrides deny, forced prompts, role or workflow gates.
 /permissions shows mode and grant counts; /permissions reset clears temporary file grants.`

@@ -114,7 +114,7 @@ func (r *Registry) decision(t permissionTarget) (action, reason string) {
 		return "ask", "explicit ask rule"
 	case t.sensitive || (t.resolved != "" && (sensitiveFile(t.value) || sensitiveFile(t.resolved))):
 		return "ask", "sensitive file"
-	case allow, t.tool == "read", t.tool == "dispatch_subagents", r.permissions.Mode == "bypassPermissions":
+	case allow, t.tool == "read", t.tool == "ls", t.tool == "glob", t.tool == "grep", t.tool == "dispatch_subagents", r.permissions.Mode == "bypassPermissions":
 		return "allow", ""
 	case r.permissions.Mode == "acceptEdits" && (t.tool == "write" || t.tool == "edit"):
 		return "allow", ""
@@ -164,12 +164,21 @@ func (r *Registry) localTarget(name string, a args) (permissionTarget, error) {
 		t.value = *a.Command
 		return t, nil
 	}
+	writing := name == "write" || name == "edit"
+	requested := ""
+	if a.Path != nil {
+		requested = *a.Path
+	} else if name == "ls" || name == "glob" || name == "grep" {
+		requested = "."
+	}
+	if requested == "" {
+		return t, errors.New("missing path")
+	}
 	// Resolve even a missing final component for a write, using its real parent.
-	real, err := r.path(*a.Path, name != "read")
+	real, err := r.path(requested, writing)
 	if err != nil {
 		return t, err
 	}
-	requested := *a.Path
 	if !filepath.IsAbs(requested) {
 		requested = filepath.Join(r.Workdir, requested)
 	}

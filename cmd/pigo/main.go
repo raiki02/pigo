@@ -867,7 +867,7 @@ func terminalPlanText(text string) string {
 
 const subagentHelp = `Subagents: the main agent may dispatch independent tasks concurrently and waits for all reports before continuing.
 -max-subagents 4 (1..8) limits each batch; -subagent-max-steps 10 (1..50) limits requests per child.
-Children have independent memory history and role-specific tools; no recursive delegation, plan approval or child compaction.
+Children have independent memory history and role-specific tools (explore/research: read/ls/glob/grep; verify adds bash); no recursive delegation, plan approval or child compaction.
 Child model requests incur extra API costs. Delegation does not authorize writes/bash/MCP; -yes skips ordinary confirmation only.
 Child intermediate history is not saved, but prompts and final reports remain in the main session. Cancellation does not undo side effects.
 Status goes to stderr, not stdout; children share the workspace and MCP sessions, not an OS sandbox.`

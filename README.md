@@ -24,7 +24,7 @@ export DEEPSEEK_API_KEY='你的 API Key'
 ./pigo -workdir /path/to/project
 ```
 
-输入编程任务，模型会流式输出，并按需使用 `read`、`write`、`edit`、`bash`。普通本地读取默认放行，编辑、命令和远程调用默认询问。敏感文件即使只读也需要确认，详见下文「工具权限与授权规则」。
+输入编程任务，模型会流式输出，并按需使用 `read`、`ls`、`glob`、`grep`、`write`、`edit`、`bash`。普通本地读取/查找默认放行，编辑、命令和远程调用默认询问。敏感文件即使只读也需要确认，详见下文「工具权限与授权规则」。
 
 - `/help`：显示帮助
 - `/permissions`：查看权限模式、配置规则数和临时授权数
@@ -131,7 +131,7 @@ thinking 和展示开关属于本次进程配置，不写入 session metadata，
 
 | 权限模式 | 未被更高优先级规则限制时的行为 |
 |---|---|
-| `default`（默认） | 允许普通本地 `read` 和 `dispatch_subagents`；本地 `write/edit`、`bash`、所有 MCP 调用默认询问 |
+| `default`（默认） | 允许普通本地 `read`、`ls`、`glob`、`grep` 和 `dispatch_subagents`；本地 `write/edit`、`bash`、所有 MCP 调用默认询问 |
 | `acceptEdits` | 在默认行为上额外允许普通本地 `write/edit`，不自动批准命令或远程编辑 |
 | `dontAsk` | 保留默认允许项和规则明确允许项，所有需要询问的调用直接拒绝，包括显式 `ask` |
 | `bypassPermissions` | 跳过普通询问，仍遵守 `deny`、强制确认、工作流、角色和文件边界；只用于可信或隔离环境 |
@@ -150,7 +150,8 @@ thinking 和展示开关属于本次进程配置，不写入 session metadata，
 }
 ```
 
-- 直接写工具名表示整个工具，例如 `bash`、`read`、`mcp`。`dispatch_subagents` 仅支持工具名，批准委派不等于批准子任务的工具调用。
+- 直接写工具名表示整个工具，例如 `bash`、`read`、`ls`、`glob`、`grep`、`mcp`。`dispatch_subagents` 仅支持工具名，批准委派不等于批准子任务的工具调用。
+- `read`、`ls`、`glob`、`grep` 同为只读文件工具，默认放行并遵守同一套工作区边界与权限规则；`glob`/`grep` 递归结果自动跳过 `.git`、`.pigo`、敏感文件、受保护文件与越界符号链接。
 - 文件规则支持单个路径段中的 `*`、`?` 和末尾递归目录 `/**`，不是完整的 gitignore 语法。规范化请求路径与符号链接解析后的路径中，任一匹配即触发 `deny/ask`（忽略大小写），同一条 `allow` 必须同时匹配两者（区分大小写）。文件操作前再次核对目标。
 - `bash(go test ./...)` 仅精确匹配完整命令字符串，不按前缀或通配符放行。交互确认时若转义后的 Bash 参数预览被截断，直接拒绝。**文件工具规则不能限制已批准的 Shell 进程**，命令也可能执行仓库代码；不可信项目请使用隔离环境。
 - `mcp(docs/search)` 匹配服务 ID 和远程工具原名，不是模型端的哈希名称；`mcp(docs/*)` 匹配该服务全部工具。规则约束工具调用，不控制启动时的服务发现、项目上下文加载或 Skill 索引。
@@ -159,7 +160,7 @@ thinking 和展示开关属于本次进程配置，不写入 session metadata，
 
 输入 `y` 或 `yes` 仅批准本次。提示中出现 `session` 时，可输入它来批准当前主会话中**同一工具、同一文件路径**的后续普通编辑；`write` 和 `edit` 分别授权。其他输入拒绝。显式 `ask`、敏感文件、请求和实际路径不同的文件、Bash、MCP、委派及子 Agent 均不复用临时授权。`/permissions reset`、成功切换 `/new` 或 `/resume`、退出进程都会清空授权，恢复 JSONL 不会恢复授权。
 
-本地文件工具访问 `.git`、`.claude`、`.env`、`.env.*`、`mcp.json`、实际 MCP 配置、`.pigo/sessions/` 下的文件或当前会话文件时需要强制确认。硬限制仍优先：禁止写入 `.pigo` 和当前会话文件，禁止通过文件工具读写当前权限规则文件。
+本地文件工具访问 `.git`、`.claude`、`.env`、`.env.*`、`mcp.json`、实际 MCP 配置、`.pigo/sessions/` 下的文件或当前会话文件时需要强制确认；`ls`/`glob`/`grep` 显式指定这些敏感路径时同样强制确认，目录递归扫描时则直接跳过敏感与受保护条目。硬限制仍优先：禁止写入 `.pigo` 和当前会话文件，禁止通过文件工具读写当前权限规则文件。
 
 普通工具调用被策略拒绝时，模型收到带 `code: "denied"`、`executed: false`、原因及提示的工具结果，可以说明阻塞并等待用户指示。规划时编辑只暂存，明确拒绝的编辑不入队；`/execute` 后逐项重新检查完整权限。应用暂存操作失败会停止执行，不回滚先前已完成的操作。
 
@@ -205,12 +206,22 @@ workflow 记录保存任务 mode 快照、阶段和原始目标/方案消息引�
 
 | role | 默认工具 | 显式 tools 的行为 |
 |---|---|---|
-| `explore` | `read` | 只能收窄为角色内工具 |
-| `research` | `read` + 本地已发现并分类为 read 的 MCP 工具 | 显式列表仅选内置 `read`，不再加入 MCP |
-| `verify` | `read`、`bash` | 只能收窄，bash 仍须授权 |
-| `custom` | 无默认集 | 必须显式选择 `read/write/edit/bash` 的非空子集 |
+| `explore` | `read`、`ls`、`glob`、`grep` | 只能收窄为角色内工具 |
+| `research` | `read`、`ls`、`glob`、`grep` + 本地已发现并分类为 read 的 MCP 工具 | 显式列表仅选内置工具，不再加入 MCP |
+| `verify` | `read`、`ls`、`glob`、`grep`、`bash` | 只能收窄，bash 仍须授权 |
+| `custom` | 无默认集 | 必须显式选择 `read/write/edit/bash/ls/glob/grep` 的非空子集 |
 
 工具按角色策略和父 Registry 可见工具求交集。子 Registry 具有独立门禁、pending、定义和精确路由；隐藏工具即使被模型伪造调用也不能执行。模型不能通过参数引用任意 `mcp_*`、审批或委派工具。research 的 read 分类只决定工具可见性，每次 MCP 调用仍要通过权限检查。
+
+### 只读查找工具
+
+主 Agent 与子 Agent 都可以使用三个只读查找工具，无需 `bash`：
+
+- `ls`：列出工作区目录（目录在前、按路径升序），`limit` 默认 200、最大 500。
+- `glob`：按工作区相对 glob 查找文件，支持 `*`、`?`、`[...]` 与递归 `**`；`limit` 默认 200、最大 500。
+- `grep`：按 Go RE2 正则逐行搜索，可选 `glob` 文件过滤、`context` 前后文 0..3 行、`limit` 默认 50、最大 200。
+
+三者归类为 read capability，默认权限与规划阶段可用；递归扫描跳过 `.git`、`.pigo`、敏感文件、受保护文件和越界符号链接，显式传入敏感路径仍需强制确认。输出 JSON 不超过 64 KiB，超出裁剪并标记 `truncated`；`grep` 单行超过 1024 字节按 UTF-8 边界截断。
 
 ### 委派参数与结果
 

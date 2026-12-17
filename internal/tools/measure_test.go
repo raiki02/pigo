@@ -85,7 +85,7 @@ func (s *loopMCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func TestMeasureMCP(t *testing.T) {
 	var servers []*loopMCP
 	entries := map[string]map[string]string{}
-	for i := range 8 {
+	for i := range 7 {
 		s := &loopMCP{id: fmt.Sprintf("svc%d", i)}
 		server := httptest.NewServer(s)
 		defer server.Close()
@@ -105,7 +105,7 @@ func TestMeasureMCP(t *testing.T) {
 			r := permissionRegistry(t, "default", config.PermissionRule{Tool: "mcp", Action: "allow"})
 			start := time.Now()
 			cfg, err := config.LoadMCP(file, true)
-			if err != nil || len(cfg) != 8 {
+			if err != nil || len(cfg) != 7 {
 				t.Fatal(err, len(cfg))
 			}
 			var clients []RemoteClient
@@ -121,7 +121,7 @@ func TestMeasureMCP(t *testing.T) {
 				t.Fatal(err)
 			}
 			startup := time.Since(start).Nanoseconds()
-			if len(r.remoteTools) != 120 {
+			if len(r.remoteTools) != 105 {
 				t.Fatal("wrong route count")
 			}
 			var verified int

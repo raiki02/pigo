@@ -27,7 +27,7 @@ var ErrBusinessLocked = errors.New("business execution is locked")
 
 func builtinCapability(name string) mcp.ToolCapability {
 	switch name {
-	case "read":
+	case "read", "ls", "glob", "grep":
 		return mcp.CapabilityRead
 	case "write", "edit":
 		return mcp.CapabilityEdit
@@ -114,6 +114,9 @@ type args struct {
 	New     *string `json:"new_text,omitempty"`
 	Command *string `json:"command,omitempty"`
 	Timeout *int    `json:"timeout_seconds,omitempty"`
+	Pattern *string `json:"pattern,omitempty"`
+	Glob    *string `json:"glob,omitempty"`
+	Context *int    `json:"context,omitempty"`
 }
 
 func New(workdir string, timeout time.Duration, auth Authorize) (*Registry, error) {
@@ -399,6 +402,9 @@ func (r *Registry) ProtectFile(path string) error { return r.protect(path, "log"
 func Definitions() []deepseek.ToolDefinition {
 	specs := []struct{ name, desc, properties, required string }{
 		{"read", "Read a workspace text file; offset starts at 1", `"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}`, `"path"`},
+		{"ls", "List a workspace directory (read-only); directories first, sorted by name; skips .git/.pigo and sensitive entries", `"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}`, ``},
+		{"glob", "Find files matching a workspace-relative glob pattern (read-only); supports *, ?, [...] and **; skips .git/.pigo and sensitive files", `"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}`, `"pattern"`},
+		{"grep", "Search workspace files with a Go regexp (read-only); optional glob filter, 0-3 context lines and max matches", `"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"context":{"type":"integer","minimum":0,"maximum":3},"limit":{"type":"integer","minimum":1,"maximum":200}`, `"pattern"`},
 		{"write", "Create or overwrite a workspace file (requires permission)", `"path":{"type":"string"},"content":{"type":"string"}`, `"path","content"`},
 		{"edit", "Replace exactly one occurrence (requires permission)", `"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}`, `"path","old_text","new_text"`},
 		{"bash", "Run bash -lc (not a sandbox; requires permission)", `"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}`, `"command"`},
@@ -417,6 +423,14 @@ func parse(name, raw string) (args, error) {
 	case "read":
 		required = []string{"path"}
 		allowed = map[string]bool{"path": true, "offset": true, "limit": true}
+	case "ls":
+		allowed = map[string]bool{"path": true, "limit": true}
+	case "glob":
+		required = []string{"pattern"}
+		allowed = map[string]bool{"pattern": true, "path": true, "limit": true}
+	case "grep":
+		required = []string{"pattern"}
+		allowed = map[string]bool{"pattern": true, "path": true, "glob": true, "context": true, "limit": true}
 	case "write":
 		required = []string{"path", "content"}
 		allowed = map[string]bool{"path": true, "content": true}
@@ -465,6 +479,24 @@ func parse(name, raw string) (args, error) {
 	}
 	if a.Timeout != nil && (*a.Timeout < 1 || *a.Timeout > 300) {
 		return a, errors.New("timeout must be 1..300 seconds")
+	}
+	switch name {
+	case "ls", "glob":
+		if a.Limit != nil && *a.Limit > maxSearchLimit {
+			return a, fmt.Errorf("limit must be 1..%d", maxSearchLimit)
+		}
+	case "grep":
+		if a.Limit != nil && *a.Limit > maxGrepLimit {
+			return a, fmt.Errorf("limit must be 1..%d", maxGrepLimit)
+		}
+		if a.Context != nil && (*a.Context < 0 || *a.Context > maxGrepContext) {
+			return a, fmt.Errorf("context must be 0..%d", maxGrepContext)
+		}
+	}
+	if name == "glob" || name == "grep" {
+		if err := validateSearchArgs(name, a); err != nil {
+			return a, err
+		}
 	}
 	return a, nil
 }
@@ -562,12 +594,18 @@ func (r *Registry) Execute(ctx context.Context, c deepseek.ToolCall) string {
 		if staging {
 			return json.RawMessage(r.capture(name, c.Function.Arguments, mcp.CapabilityEdit, "builtin-"+name)), nil
 		}
-		if name != "read" && !r.businessAllowed {
+		if builtinCapability(name) != mcp.CapabilityRead && !r.businessAllowed {
 			return nil, ErrBusinessLocked
 		}
 		switch name {
 		case "read":
 			return r.read(ctx, a, target)
+		case "ls":
+			return r.ls(ctx, a, target)
+		case "glob":
+			return r.glob(ctx, a, target)
+		case "grep":
+			return r.grep(ctx, a, target)
 		case "write":
 			return r.write(a, target)
 		case "edit":
