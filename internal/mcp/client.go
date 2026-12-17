@@ -1,4 +1,5 @@
-// Package mcp implements a bounded Streamable HTTP MCP protocol subset.
+// Package mcp implements a bounded MCP protocol subset over Streamable HTTP
+// POST and newline-delimited stdio JSON-RPC.
 package mcp
 
 import (
@@ -103,6 +104,7 @@ type Client struct {
 	opMu         sync.Mutex
 	stateMu      sync.RWMutex
 	http         *http.Client
+	stdio        *stdioConn
 	server       config.MCPServer
 	timeout      time.Duration
 	nextID       uint64
@@ -117,6 +119,9 @@ type Client struct {
 }
 
 func New(server config.MCPServer) *Client {
+	if server.Type == "stdio" {
+		return newClient(server, nil)
+	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	return newClient(server, &http.Transport{
@@ -127,14 +132,20 @@ func New(server config.MCPServer) *Client {
 }
 
 func newClient(server config.MCPServer, transport http.RoundTripper) *Client {
-	headers := make(map[string]string, len(server.Headers))
-	for k, v := range server.Headers {
-		headers[k] = v
+	if server.Headers != nil {
+		headers := make(map[string]string, len(server.Headers))
+		for k, v := range server.Headers {
+			headers[k] = v
+		}
+		server.Headers = headers
 	}
-	server.Headers = headers
-	return &Client{server: server, timeout: server.Timeout, http: &http.Client{Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	c := &Client{server: server, timeout: server.Timeout}
+	if transport != nil {
+		c.http = &http.Client{Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	return c
 }
 
 func (c *Client) Initialized() bool {
@@ -261,10 +272,13 @@ func (c *Client) ToolIdentity(name string) (string, string, string, bool) {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
 	remote, ok := c.routes[name]
-	u, _ := url.Parse(c.server.URL)
-	origin := ""
-	if u != nil {
-		origin = u.Scheme + "://" + u.Host
+	origin := "stdio"
+	if c.server.Type != "stdio" {
+		origin = ""
+		u, _ := url.Parse(c.server.URL)
+		if u != nil {
+			origin = u.Scheme + "://" + u.Host
+		}
 	}
 	return c.server.ID, origin, remote, ok && c.ready && !c.closed
 }
@@ -714,6 +728,12 @@ func (c *Client) post(ctx context.Context, method string, params any, id uint64,
 	if err != nil {
 		return nil, errors.New("mcp: invalid local request")
 	}
+	if c.server.Type == "stdio" {
+		return c.postStdio(ctx, body, id)
+	}
+	if c.http == nil {
+		return nil, errors.New("mcp: HTTP transport unavailable")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("mcp: cannot construct request")
@@ -841,6 +861,9 @@ func (c *Client) Close(ctx context.Context) error {
 	s := c.session
 	c.session = ""
 	c.stateMu.Unlock()
+	if c.server.Type == "stdio" {
+		return c.closeStdio(ctx)
+	}
 	defer c.http.CloseIdleConnections()
 	if s == "" {
 		return nil
