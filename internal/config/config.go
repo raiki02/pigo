@@ -164,6 +164,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	for i := range c.MCPServers {
+		c.MCPServers[i].Workdir = c.Workdir
+	}
 	// Protect the actual configuration even when it is not named mcp.json.
 	c.Permissions.MCPFile = c.MCPConfig
 	if real, err := filepath.EvalSymlinks(c.MCPConfig); err == nil {

@@ -23,11 +23,16 @@ type MCPServer struct {
 	URL      string
 	Timeout  time.Duration
 	Headers  map[string]string `json:"-"`
+	Command  string
+	Args     []string          `json:"-"`
+	Env      map[string]string `json:"-"`
+	Workdir  string            `json:"-"`
 	Disabled bool
 }
 
 var serverID = regexp.MustCompile(`^[a-z][a-z0-9_]{0,23}$`)
 var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func ValidServerID(id string) bool { return serverID.MatchString(id) }
 
@@ -116,6 +121,24 @@ func LoadMCP(path string, explicit bool) ([]MCPServer, error) {
 					}
 					s.Headers[name] = text
 				}
+			case "command":
+				err = json.Unmarshal(raw, &s.Command)
+			case "args":
+				err = json.Unmarshal(raw, &s.Args)
+				if err == nil && s.Args == nil {
+					err = errors.New("args requires an array")
+				}
+			case "env":
+				var values map[string]json.RawMessage
+				values, err = configObject(raw)
+				s.Env = make(map[string]string, len(values))
+				for name, value := range values {
+					var text string
+					if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &text) != nil {
+						return nil, fail(field+".env", "requires string values")
+					}
+					s.Env[name] = text
+				}
 			default:
 				return nil, fail(field, "unknown field")
 			}
@@ -136,51 +159,94 @@ func ValidateMCPServer(s MCPServer) error {
 	if !ValidServerID(s.ID) {
 		return errors.New("invalid service ID")
 	}
-	if s.Type != "http" {
-		return errors.New("type must be http")
-	}
 	if s.Timeout <= 0 || s.Timeout > 300*time.Second {
 		return errors.New("timeout must be >0 and <=300s")
 	}
-	if ValidateURL(s.URL) != nil || strings.ContainsAny(s.URL, "?#") {
-		return errors.New("url requires HTTPS or loopback HTTP without userinfo, query, or fragment")
-	}
-	u, err := url.Parse(s.URL)
-	if err != nil || u.Hostname() == "" {
-		return errors.New("url requires a valid host")
-	}
-	if port := u.Port(); port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
-			return errors.New("url requires a valid port")
+	switch s.Type {
+	case "http":
+		if s.Command != "" || s.Args != nil || s.Env != nil {
+			return errors.New("http service cannot set command, args, or env")
 		}
-	}
-	if len(s.Headers) > 32 {
-		return errors.New("headers exceed 32 entries")
-	}
-	seen, size := map[string]bool{}, 0
-	for name, value := range s.Headers {
-		key := strings.ToLower(name)
-		switch key {
-		case "host", "content-length", "connection", "transfer-encoding", "content-type", "accept",
-			"mcp-protocol-version", "mcp-session-id", "te", "trailer", "upgrade", "proxy-connection":
-			return errors.New("headers contain a reserved name")
+		if ValidateURL(s.URL) != nil || strings.ContainsAny(s.URL, "?#") {
+			return errors.New("url requires HTTPS or loopback HTTP without userinfo, query, or fragment")
 		}
-		if !headerName.MatchString(name) || seen[key] || strings.ContainsAny(value, "\r\n") {
-			return errors.New("headers contain an invalid or duplicate name or value")
+		u, err := url.Parse(s.URL)
+		if err != nil || u.Hostname() == "" {
+			return errors.New("url requires a valid host")
 		}
-		for _, ch := range []byte(value) {
-			if ch == 0x7f || ch < 0x20 && ch != '\t' {
-				return errors.New("headers contain an invalid value")
+		if port := u.Port(); port != "" {
+			n, err := strconv.Atoi(port)
+			if err != nil || n < 1 || n > 65535 {
+				return errors.New("url requires a valid port")
 			}
 		}
-		seen[key] = true
-		size += len(name) + len(value)
+		if len(s.Headers) > 32 {
+			return errors.New("headers exceed 32 entries")
+		}
+		seen, size := map[string]bool{}, 0
+		for name, value := range s.Headers {
+			key := strings.ToLower(name)
+			switch key {
+			case "host", "content-length", "connection", "transfer-encoding", "content-type", "accept",
+				"mcp-protocol-version", "mcp-session-id", "te", "trailer", "upgrade", "proxy-connection":
+				return errors.New("headers contain a reserved name")
+			}
+			if !headerName.MatchString(name) || seen[key] || strings.ContainsAny(value, "\r\n") {
+				return errors.New("headers contain an invalid or duplicate name or value")
+			}
+			for _, ch := range []byte(value) {
+				if ch == 0x7f || ch < 0x20 && ch != '\t' {
+					return errors.New("headers contain an invalid value")
+				}
+			}
+			seen[key] = true
+			size += len(name) + len(value)
+		}
+		if size > 16<<10 {
+			return errors.New("headers exceed 16 KiB")
+		}
+		return nil
+	case "stdio":
+		if s.URL != "" || s.Headers != nil {
+			return errors.New("stdio service cannot set url or headers")
+		}
+		if s.Command == "" || len(s.Command) > 4096 || !utf8.ValidString(s.Command) ||
+			strings.TrimSpace(s.Command) == "" || strings.ContainsAny(s.Command, "\x00\r\n") {
+			return errors.New("command requires a bounded non-empty string without NUL or newlines")
+		}
+		if len(s.Args) > 64 {
+			return errors.New("args exceed 64 entries")
+		}
+		total := 0
+		for _, arg := range s.Args {
+			if len(arg) > 16<<10 || !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
+				return errors.New("args contain an invalid or oversized value")
+			}
+			total += len(arg)
+		}
+		if total > 32<<10 {
+			return errors.New("args exceed 32 KiB")
+		}
+		if len(s.Env) > 64 {
+			return errors.New("env exceed 64 entries")
+		}
+		envSize := 0
+		for name, value := range s.Env {
+			if !envName.MatchString(name) || len(name) > 256 {
+				return errors.New("env contains an invalid name")
+			}
+			if len(value) > 16<<10 || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+				return errors.New("env contains an invalid or oversized value")
+			}
+			envSize += len(name) + len(value)
+		}
+		if envSize > 32<<10 {
+			return errors.New("env exceeds 32 KiB")
+		}
+		return nil
+	default:
+		return errors.New("type must be http or stdio")
 	}
-	if size > 16<<10 {
-		return errors.New("headers exceed 16 KiB")
-	}
-	return nil
 }
 
 func configObject(raw []byte) (map[string]json.RawMessage, error) {

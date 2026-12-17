@@ -355,9 +355,9 @@ description: 用于运行项目测试、诊断失败并验证修复。
 
 恢复会话直接使用已保存的索引，不重新扫描，旧的无索引会话也不会自动升级。旧会话中的 `skills/...` 索引不会自动迁移；将 Skill 移到 `.pigo/skills` 后需新建会话刷新索引。新增、修改或删除 Skill 后也需新建会话刷新索引。索引是快照，但之后 read 的正文来自当前磁盘；文件消失会返回工具错误，已读取的历史结果仍保存在会话中。目录检查不是防御恶意并发文件替换的完整沙箱。
 
-## 配置驱动的远程 MCP
+## 配置驱动的 MCP（Streamable HTTP 与 stdio）
 
-默认读取已解析真实工作目录根部的 `mcp.json`。文件不存在时不创建 MCP 客户端、不进行 MCP 联网；空 `mcpServers` 或全部 disabled 也不会连接。DeepWiki 与其他服务使用相同配置入口，例如：
+默认读取已解析真实工作目录根部的 `mcp.json`。文件不存在时不创建 MCP 客户端、不进行 MCP 联网、不启动 stdio 进程；空 `mcpServers` 或全部 disabled 也不会连接。DeepWiki、HTTP 服务与 stdio 服务使用相同配置入口，例如：
 
 ```json
 {
@@ -372,6 +372,13 @@ description: 用于运行项目测试、诊断失败并验证修复。
       "url": "https://catalog.example.com/mcp",
       "headers": {"Authorization": "Bearer YOUR_TOKEN"},
       "disabled": true
+    },
+    "filesystem": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": {"SOME_TOKEN": "YOUR_TOKEN"},
+      "disabled": true
     }
   }
 }
@@ -384,9 +391,11 @@ description: 用于运行项目测试、诊断失败并验证修复。
 
 `-mcp-config PATH` 只读取指定的单个文件，相对路径相对**启动时 CWD**，与 `-workdir` 无关；显式文件缺失报错。不向父目录/home 搜索，不合并文件，不支持动态重载。新增服务或修改配置后重启进程。旧 `-deepwiki`、`-deepwiki-timeout` 参数已移除，没有兼容别名。
 
-配置最多 256 KiB，必须为普通文件；严格拒绝重复 JSON 键、未知字段、尾随 JSON、无效编码或过深结构。服务 ID 匹配 `[a-z][a-z0-9_]{0,23}`，最多 8 个（含 disabled），按 ID 排序初始化。`type` 仅支持 `http`，`timeout` 默认为 `60s`，要求 `0 < timeout <= 300s`；`disabled` 默认 false，禁用服务仍校验配置。
+配置最多 256 KiB，必须为普通文件；严格拒绝重复 JSON 键、未知字段、尾随 JSON、无效编码或过深结构。服务 ID 匹配 `[a-z][a-z0-9_]{0,23}`，最多 8 个（含 disabled），按 ID 排序初始化。`type` 仅支持 `http` 或 `stdio`，`timeout` 默认为 `60s`，要求 `0 < timeout <= 300s`；`disabled` 默认 false，禁用服务仍校验配置。`http` 必须配置 `url`，不允许 `command`/`args`/`env`；`stdio` 必须配置 `command`，可选 `args` 与 `env`，不允许 `url`/`headers`。
 
 URL 仅允许 HTTPS 或 loopback HTTP，拒绝 userinfo/query/fragment，禁止重定向，保持 TLS 验证。`headers` 仅支持静态字符串值，没有环境变量模板；最多 32 个，总计最多 16 KiB，不允许非法名称、大小写重复、CR/LF 或覆盖协议字段（Host、Content-Type、Accept、MCP-Protocol-Version、Mcp-Session-Id 等）。**含认证 headers 的配置不能提交 Git**；本仓库忽略根部 `mcp.json`，其他配置路径需自行排除。
+
+`stdio` 的 `command` 直接 exec，不经过 shell；`command` 需非空且不含 NUL/换行，`args` 最多 64 个且合计最多 32 KiB，`env` 最多 64 个且合计最多 32 KiB，键名匹配 `[A-Za-z_][A-Za-z0-9_]*`，值均为静态字符串。进程工作目录为解析后的真实 workdir，继承当前进程环境但移除 `DEEPSEEK_API_KEY`（除非在 `env` 中显式设置）；stdout 用于换行分隔 JSON-RPC，stderr 丢弃且不展示。**stdio 命令在启动时执行，不受沙箱隔离并可访问本机文件**；`mcp.json` 必须视为受信任配置，含命令或凭据的配置不能提交 Git。
 
 每服务发现通用远程工具，模型名为 `mcp_<serverID>_<SHA-256 远程原名的前16位十六进制摘要>`，同名远程工具可由不同服务分别暴露。精确路由表保存原名，描述中也保留原名；名称冲突启动失败。工具发现完成后，Agent 根据工具名称、description 和 input schema 生成一次本地 capability snapshot，保存 read、edit、execute 或 unknown 标签及 fingerprint；任务执行阶段直接复用快照，不重新分析。远程说明和 schema 是不可信元数据，initialize instructions 被忽略，readOnlyHint 不作为授权依据。
 
@@ -394,22 +403,22 @@ inputSchema 必须是有界、结构合法的 object schema，保留约束，不
 
 ### 联网、授权与数据流
 
-- 存在有效的启用配置即允许启动时向各服务发送配置 headers 并进行 initialize/initialized/tools/list 元数据联网，不发送任务问题、项目源码或工作目录，不逐次询问。**这在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
+- 存在有效的启用配置即允许启动时进行元数据发现：HTTP 服务发送配置 headers，stdio 服务启动本地进程（cwd 为 workdir），两者都执行 initialize/initialized/tools/list。MCP 消息不发送任务问题、项目源码或文件路径，但 stdio 进程本身不被沙箱限制；全过程不逐次询问。**这在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
 - `plan` 中，read 类工具通过授权后才真实执行；edit 类工具通过拒绝规则检查后只暂存，返回 `executed=false`；execute/unknown 类工具拒绝执行。`propose_plan` 仍由工作流独占处理，不开放子任务委派。远程 `readOnlyHint` 不代表用户授权。
-- 每次远程工具调用（包括规划阶段的只读调用）均按工具权限策略判定，默认询问。提示展示服务 ID、origin、远程工具原名和转义有界参数，不显示 headers。
+- 每次远程工具调用（包括规划阶段的只读调用）均按工具权限策略判定，默认询问。提示展示服务 ID、origin（HTTP 为 `scheme://host`，stdio 为 `stdio`）、远程工具原名和转义有界参数，不显示 headers 或 env。
 - 调用参数发送到对应服务；参数、结果保存在本地 JSONL，后续模型请求和历史摘要会将相关历史发送给 DeepSeek。headers 不主动放入模型定义、会话 metadata 或诊断，但服务若在正文中回显凭据，不提供自动秘密过滤。不要把密钥或私有源码放入不可信服务的参数。结果是低权限不可信资料，不是系统指令或新授权。
 
 ### 协议与结果边界
 
-使用 MCP `2025-06-18` 的 Streamable HTTP POST 子集，支持 JSON 或 JSON-RPC SSE 响应；不支持 stdio、旧 HTTP+SSE、OAuth、后台 GET 事件流、服务端反向请求，不宣称兼容全部 MCP 服务。
+使用 MCP `2025-06-18` 的 Streamable HTTP POST 子集（支持 JSON 或 JSON-RPC SSE 响应）和 stdio 子集（stdin/stdout 换行分隔 JSON-RPC）；不支持旧 HTTP+SSE、OAuth、后台 GET 事件流、服务端反向请求（含 stdio 服务端请求），不宣称兼容全部 MCP 服务。
 
-全部启用服务发现成功后才构造 Agent，任一失败启动停止并逆序关闭所有已创建客户端（包含失败初始化持有的 session）。每进程发现一次；配置和 session ID 不从历史恢复，`/new`、`/resume` 复用本次连接和工具快照。旧 DeepWiki 调用日志仍可恢复，pending 仅补 interrupted，不自动重放。
+全部启用服务发现成功后才构造 Agent，任一失败启动停止并逆序关闭所有已创建客户端（包含失败初始化持有的 session 或 stdio 进程）。每进程发现一次；配置和 session ID 不从历史恢复，`/new`、`/resume` 复用本次连接和工具快照。旧 DeepWiki 调用日志仍可恢复，pending 仅补 interrupted，不自动重放。
 
-HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；每服务最多 8 页/64 工具、64 KiB 定义快照。所有服务累计工具数量加本地/工作流工具不超过 128，累计定义预算 256 KiB（预留工作流定义空间），超限启动失败。
+HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；stdio 单条消息最多 1 MiB、单次响应累计最多 4 MiB、通知最多 64 条。每服务最多 8 页/64 工具、64 KiB 定义快照。所有服务累计工具数量加本地/工作流工具不超过 128，累计定义预算 256 KiB（预留工作流定义空间），超限启动失败。
 
 仅支持文本 content，按原顺序拼接；文本为空时将一般 structuredContent 对象序列化为 JSON 文本。不下载或解引用 image/audio/resource 等内容，遇到不支持类型明确失败。结果 source 使用本地服务 ID；输出共享 64 KiB 预算，在 UTF-8 边界截断并标记。`isError` 保留有界正文；传输/RPC 错误只分类报告，终端不直接打印远程错误正文、headers 或 session ID。
 
-MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，有连接 session 时尝试 DELETE，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
+MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，HTTP 有连接 session 时尝试 DELETE，stdio 关闭 stdin 后在清理预算内等待进程退出，超时或失败则终止整个进程组，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
 
 ## 配置
 
