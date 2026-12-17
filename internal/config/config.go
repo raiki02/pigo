@@ -24,6 +24,7 @@ type Config struct {
 	LogFile                                  string      `json:"-"` // explicit -log-file PATH (single shared file)
 	LogDir                                   string      `json:"-"` // default per-session log directory
 	MCPServers                               []MCPServer `json:"-"`
+	AllowMCPStdio                            bool
 	Yes                                      bool
 	MaxSteps                                 int
 	MaxSubagents, SubagentMaxSteps           int
@@ -45,6 +46,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	f.StringVar(&c.Workdir, "workdir", ".", "project directory")
 	f.StringVar(&c.MCPConfig, "mcp-config", "", "single MCP config file (relative to startup CWD); default workdir/mcp.json")
+	f.BoolVar(&c.AllowMCPStdio, "allow-mcp-stdio", false, "allow configured stdio MCP commands to start (skipped otherwise, including plan mode)")
 	f.StringVar(&c.LogFile, "log-file", "", "diagnostic log file (default per-session workdir/.pigo/logs/<session-id>.log; 'off' disables)")
 	f.StringVar(&c.Prompt, "prompt", "", "single prompt")
 	f.StringVar(&c.Session, "session", "", "resume JSONL session")
@@ -166,6 +168,13 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	for i := range c.MCPServers {
 		c.MCPServers[i].Workdir = c.Workdir
+		if c.MCPServers[i].Type == "stdio" && c.MCPServers[i].Cwd != "" {
+			resolved, err := ResolveMCPCwd(c.Workdir, c.MCPServers[i].Cwd)
+			if err != nil {
+				return c, fmt.Errorf("mcp.mcpServers.%s.cwd: %s", c.MCPServers[i].ID, err.Error())
+			}
+			c.MCPServers[i].Cwd = resolved
+		}
 	}
 	// Protect the actual configuration even when it is not named mcp.json.
 	c.Permissions.MCPFile = c.MCPConfig

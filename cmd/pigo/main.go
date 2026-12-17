@@ -270,8 +270,13 @@ func runWithMCPFactory(args []string, in io.Reader, out, errout io.Writer, geten
 		if server.Disabled {
 			continue
 		}
+		if server.Type == "stdio" && !c.AllowMCPStdio {
+			fmt.Fprintf(errout, "MCP %s: skipped configured stdio service; pass -allow-mcp-stdio to permit starting its local command (skipped in all modes, including plan).\n", server.ID)
+			logEvent("warn", "mcp.stdio_skipped", map[string]any{"server": server.ID, "category": "stdio_not_allowed"})
+			continue
+		}
 		if server.Type == "stdio" {
-			fmt.Fprintf(errout, "MCP %s: starting configured local stdio process for metadata discovery; it runs with workdir %s and inherits the local environment (except DEEPSEEK_API_KEY unless configured), but no project source or task question is sent over MCP. Plan mode can call tools classified as read.\n", server.ID, c.Workdir)
+			fmt.Fprintf(errout, "MCP %s: starting configured local stdio process (explicitly enabled by -allow-mcp-stdio) for metadata discovery; it runs with workdir %s, inherits only a minimal environment plus configured env, and receives no project source or task question over MCP. Plan mode can call tools classified as read.\n", server.ID, c.Workdir)
 		} else {
 			fmt.Fprintf(errout, "MCP %s: initializing metadata with configured headers; no project source, task question or workdir sent. Plan mode can call tools classified as read.\n", server.ID)
 		}
@@ -694,7 +699,8 @@ Navigation makes no model requests and preserves awaiting plans. Sessions live i
 const mcpHelp = `MCP: reads <real workdir>/mcp.json by default; absent file means no MCP client or network.
 -mcp-config PATH loads a single file; relative paths use startup CWD, with no search or merge.
 Configured HTTP services send static headers during startup metadata discovery (also in plan mode).
-Configured stdio commands start as local processes in real workdir (also in plan mode); not sandboxed, stderr is discarded, DEEPSEEK_API_KEY is not inherited unless set in env.
+Configured stdio services are skipped unless -allow-mcp-stdio is explicitly passed (in every mode, including plan); -yes does not enable it.
+When allowed, stdio commands start as local processes in real workdir or configured relative cwd inside it; not sandboxed, stderr is discarded, only a minimal environment plus configured env is inherited (DEEPSEEK_API_KEY only when explicitly configured).
 Metadata discovery sends no project source or task question over MCP; plan mode can call tools classified as read.
 Timeout defaults to 60s, >0 and <=300s; each service cleanup is bounded to 3s.
 MCP calls (including planning reads) use the permission policy. Confirmation shows service, origin, remote tool and bounded arguments.

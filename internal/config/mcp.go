@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,6 +27,7 @@ type MCPServer struct {
 	Command  string
 	Args     []string          `json:"-"`
 	Env      map[string]string `json:"-"`
+	Cwd      string            `json:"-"`
 	Workdir  string            `json:"-"`
 	Disabled bool
 }
@@ -93,14 +95,17 @@ func LoadMCP(path string, explicit bool) ([]MCPServer, error) {
 			return nil, fail(field, "requires an object")
 		}
 		s := MCPServer{ID: id, Timeout: 60 * time.Second}
+		var hasType, hasURL, hasCommand bool
 		for key, raw := range obj {
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 				return nil, fail(field, "null fields are not allowed")
 			}
 			switch key {
 			case "type":
+				hasType = true
 				err = json.Unmarshal(raw, &s.Type)
 			case "url":
+				hasURL = true
 				err = json.Unmarshal(raw, &s.URL)
 			case "timeout":
 				var text string
@@ -122,7 +127,10 @@ func LoadMCP(path string, explicit bool) ([]MCPServer, error) {
 					s.Headers[name] = text
 				}
 			case "command":
+				hasCommand = true
 				err = json.Unmarshal(raw, &s.Command)
+			case "cwd":
+				err = json.Unmarshal(raw, &s.Cwd)
 			case "args":
 				err = json.Unmarshal(raw, &s.Args)
 				if err == nil && s.Args == nil {
@@ -147,6 +155,13 @@ func LoadMCP(path string, explicit bool) ([]MCPServer, error) {
 				return nil, fail(field, "invalid field type or value")
 			}
 		}
+		if !hasType {
+			if hasCommand && !hasURL {
+				s.Type = "stdio"
+			} else {
+				return nil, fail(field, "type must be http or stdio")
+			}
+		}
 		if err := ValidateMCPServer(s); err != nil {
 			return nil, fail(field, err.Error())
 		}
@@ -164,8 +179,8 @@ func ValidateMCPServer(s MCPServer) error {
 	}
 	switch s.Type {
 	case "http":
-		if s.Command != "" || s.Args != nil || s.Env != nil {
-			return errors.New("http service cannot set command, args, or env")
+		if s.Command != "" || s.Args != nil || s.Env != nil || s.Cwd != "" {
+			return errors.New("http service cannot set command, args, env, or cwd")
 		}
 		if ValidateURL(s.URL) != nil || strings.ContainsAny(s.URL, "?#") {
 			return errors.New("url requires HTTPS or loopback HTTP without userinfo, query, or fragment")
@@ -235,7 +250,7 @@ func ValidateMCPServer(s MCPServer) error {
 			if !envName.MatchString(name) || len(name) > 256 {
 				return errors.New("env contains an invalid name")
 			}
-			if len(value) > 16<<10 || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+			if len(value) > 16<<10 || !utf8.ValidString(value) || !validEnvValue(value) {
 				return errors.New("env contains an invalid or oversized value")
 			}
 			envSize += len(name) + len(value)
@@ -243,10 +258,65 @@ func ValidateMCPServer(s MCPServer) error {
 		if envSize > 32<<10 {
 			return errors.New("env exceeds 32 KiB")
 		}
+		if s.Cwd != "" {
+			if len(s.Cwd) > 4096 || !utf8.ValidString(s.Cwd) || strings.TrimSpace(s.Cwd) == "" ||
+				strings.ContainsAny(s.Cwd, "\x00\r\n") {
+				return errors.New("cwd requires a bounded path without NUL or newlines")
+			}
+			if filepath.IsAbs(s.Cwd) {
+				if s.Workdir == "" || !filepath.IsAbs(s.Workdir) {
+					return errors.New("cwd must be relative to workdir")
+				}
+				rel, err := filepath.Rel(s.Workdir, filepath.Clean(s.Cwd))
+				if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return errors.New("cwd must stay within workdir")
+				}
+			} else {
+				clean := filepath.Clean(s.Cwd)
+				if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+					return errors.New("cwd must stay within workdir")
+				}
+			}
+		}
 		return nil
 	default:
 		return errors.New("type must be http or stdio")
 	}
+}
+
+func validEnvValue(value string) bool {
+	for _, ch := range []byte(value) {
+		if ch == 0x7f || (ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n') {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveMCPCwd resolves a configured relative cwd inside workdir.
+func ResolveMCPCwd(workdir, cwd string) (string, error) {
+	if cwd == "" {
+		return "", nil
+	}
+	clean := filepath.Clean(cwd)
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", errors.New("cwd must stay within workdir")
+	}
+	joined := filepath.Join(workdir, clean)
+	rel, err := filepath.Rel(workdir, joined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("cwd must stay within workdir")
+	}
+	if real, err := filepath.EvalSymlinks(joined); err == nil {
+		rel, err := filepath.Rel(workdir, real)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", errors.New("cwd must stay within workdir")
+		}
+		return real, nil
+	} else if !os.IsNotExist(err) {
+		return "", errors.New("cwd cannot be resolved")
+	}
+	return joined, nil
 }
 
 func configObject(raw []byte) (map[string]json.RawMessage, error) {

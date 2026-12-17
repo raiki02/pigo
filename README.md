@@ -391,11 +391,11 @@ description: 用于运行项目测试、诊断失败并验证修复。
 
 `-mcp-config PATH` 只读取指定的单个文件，相对路径相对**启动时 CWD**，与 `-workdir` 无关；显式文件缺失报错。不向父目录/home 搜索，不合并文件，不支持动态重载。新增服务或修改配置后重启进程。旧 `-deepwiki`、`-deepwiki-timeout` 参数已移除，没有兼容别名。
 
-配置最多 256 KiB，必须为普通文件；严格拒绝重复 JSON 键、未知字段、尾随 JSON、无效编码或过深结构。服务 ID 匹配 `[a-z][a-z0-9_]{0,23}`，最多 8 个（含 disabled），按 ID 排序初始化。`type` 仅支持 `http` 或 `stdio`，`timeout` 默认为 `60s`，要求 `0 < timeout <= 300s`；`disabled` 默认 false，禁用服务仍校验配置。`http` 必须配置 `url`，不允许 `command`/`args`/`env`；`stdio` 必须配置 `command`，可选 `args` 与 `env`，不允许 `url`/`headers`。
+配置最多 256 KiB，必须为普通文件；严格拒绝重复 JSON 键、未知字段、尾随 JSON、无效编码或过深结构。服务 ID 匹配 `[a-z][a-z0-9_]{0,23}`，最多 8 个（含 disabled），按 ID 排序初始化。`type` 仅支持 `http` 或 `stdio`，`timeout` 默认为 `60s`，要求 `0 < timeout <= 300s`；`disabled` 默认 false，禁用服务仍校验配置。省略 `type` 时，仅当存在 `command` 且没有 `url` 才推断为 `stdio`，否则或两者冲突时报错。`http` 必须配置 `url`，不允许 `command`/`args`/`env`/`cwd`；`stdio` 必须配置 `command`，可选 `args`、`env` 与 `cwd`，不允许 `url`/`headers`。
 
 URL 仅允许 HTTPS 或 loopback HTTP，拒绝 userinfo/query/fragment，禁止重定向，保持 TLS 验证。`headers` 仅支持静态字符串值，没有环境变量模板；最多 32 个，总计最多 16 KiB，不允许非法名称、大小写重复、CR/LF 或覆盖协议字段（Host、Content-Type、Accept、MCP-Protocol-Version、Mcp-Session-Id 等）。**含认证 headers 的配置不能提交 Git**；本仓库忽略根部 `mcp.json`，其他配置路径需自行排除。
 
-`stdio` 的 `command` 直接 exec，不经过 shell；`command` 需非空且不含 NUL/换行，`args` 最多 64 个且合计最多 32 KiB，`env` 最多 64 个且合计最多 32 KiB，键名匹配 `[A-Za-z_][A-Za-z0-9_]*`，值均为静态字符串。进程工作目录为解析后的真实 workdir，继承当前进程环境但移除 `DEEPSEEK_API_KEY`（除非在 `env` 中显式设置）；stdout 用于换行分隔 JSON-RPC，stderr 丢弃且不展示。**stdio 命令在启动时执行，不受沙箱隔离并可访问本机文件**；`mcp.json` 必须视为受信任配置，含命令或凭据的配置不能提交 Git。
+`stdio` 的 `command` 直接 exec，不经过 shell；`command` 需非空且不含 NUL/换行，`args` 最多 64 个且合计最多 32 KiB；`env` 最多 64 个且合计最多 32 KiB，键名匹配 `[A-Za-z_][A-Za-z0-9_]*`，值拒绝 NUL 及除 `\t`/`\r`/`\n` 外的 C0 控制字符和 `0x7f`。`cwd` 必须是有界相对路径且解析后不得逃出真实 workdir，默认使用 workdir 本身。子进程只继承最小环境白名单（`PATH`、`HOME`、`TMPDIR`、`TMP`/`TEMP`、`LANG`/`LC_*`、`XDG_*`、常用代理与证书变量等），其余宿主变量（包括 `DEEPSEEK_API_KEY`）只有写入 `env` 才会传入；stdout 用于换行分隔 JSON-RPC，stderr 丢弃且不展示。**stdio 服务默认不启动**：必须在命令行显式传入 `-allow-mcp-stdio`，否则启动阶段（包括 plan 模式）跳过并输出提示；`-yes` 不会启用它。允许启动后命令不受沙箱隔离并可访问本机文件；`mcp.json` 必须视为受信任配置，含命令或凭据的配置不能提交 Git。
 
 每服务发现通用远程工具，模型名为 `mcp_<serverID>_<SHA-256 远程原名的前16位十六进制摘要>`，同名远程工具可由不同服务分别暴露。精确路由表保存原名，描述中也保留原名；名称冲突启动失败。工具发现完成后，Agent 根据工具名称、description 和 input schema 生成一次本地 capability snapshot，保存 read、edit、execute 或 unknown 标签及 fingerprint；任务执行阶段直接复用快照，不重新分析。远程说明和 schema 是不可信元数据，initialize instructions 被忽略，readOnlyHint 不作为授权依据。
 
@@ -403,7 +403,7 @@ inputSchema 必须是有界、结构合法的 object schema，保留约束，不
 
 ### 联网、授权与数据流
 
-- 存在有效的启用配置即允许启动时进行元数据发现：HTTP 服务发送配置 headers，stdio 服务启动本地进程（cwd 为 workdir），两者都执行 initialize/initialized/tools/list。MCP 消息不发送任务问题、项目源码或文件路径，但 stdio 进程本身不被沙箱限制；全过程不逐次询问。**这在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
+- 存在有效的启用配置即允许启动时进行元数据发现：HTTP 服务发送配置 headers；stdio 服务仅在显式传入 `-allow-mcp-stdio` 时启动本地进程（cwd 为 workdir 或其内配置的 `cwd`），否则在启动阶段跳过（包括 `plan` 模式）。两者都执行 initialize/initialized/tools/list。MCP 消息不发送任务问题、项目源码或文件路径，但 stdio 进程本身不被沙箱限制；全过程不逐次询问。**HTTP 元数据发现和已显式允许的 stdio 启动在 `plan` 模式也会发生**。模型请求仍会联系 DeepSeek。
 - `plan` 中，read 类工具通过授权后才真实执行；edit 类工具通过拒绝规则检查后只暂存，返回 `executed=false`；execute/unknown 类工具拒绝执行。`propose_plan` 仍由工作流独占处理，不开放子任务委派。远程 `readOnlyHint` 不代表用户授权。
 - 每次远程工具调用（包括规划阶段的只读调用）均按工具权限策略判定，默认询问。提示展示服务 ID、origin（HTTP 为 `scheme://host`，stdio 为 `stdio`）、远程工具原名和转义有界参数，不显示 headers 或 env。
 - 调用参数发送到对应服务；参数、结果保存在本地 JSONL，后续模型请求和历史摘要会将相关历史发送给 DeepSeek。headers 不主动放入模型定义、会话 metadata 或诊断，但服务若在正文中回显凭据，不提供自动秘密过滤。不要把密钥或私有源码放入不可信服务的参数。结果是低权限不可信资料，不是系统指令或新授权。
@@ -414,11 +414,11 @@ inputSchema 必须是有界、结构合法的 object schema，保留约束，不
 
 全部启用服务发现成功后才构造 Agent，任一失败启动停止并逆序关闭所有已创建客户端（包含失败初始化持有的 session 或 stdio 进程）。每进程发现一次；配置和 session ID 不从历史恢复，`/new`、`/resume` 复用本次连接和工具快照。旧 DeepWiki 调用日志仍可恢复，pending 仅补 interrupted，不自动重放。
 
-HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；stdio 单条消息最多 1 MiB、单次响应累计最多 4 MiB、通知最多 64 条。每服务最多 8 页/64 工具、64 KiB 定义快照。所有服务累计工具数量加本地/工作流工具不超过 128，累计定义预算 256 KiB（预留工作流定义空间），超限启动失败。
+HTTP 响应最多 4 MiB，SSE 单事件最多 1 MiB、通知最多 64 条；stdio 单条消息最多 1 MiB、响应队列累计最多 4 MiB/64 条、每次响应前通知最多 64 条；stdio 通知在 reader 内计数后丢弃，不阻塞读取。非法 JSON、错误 id、服务端反向请求、超限或协议错误会立即终止连接并使后续调用快速失败。每服务最多 8 页/64 工具、64 KiB 定义快照。所有服务累计工具数量加本地/工作流工具不超过 128，累计定义预算 256 KiB（预留工作流定义空间），超限启动失败。
 
 仅支持文本 content，按原顺序拼接；文本为空时将一般 structuredContent 对象序列化为 JSON 文本。不下载或解引用 image/audio/resource 等内容，遇到不支持类型明确失败。结果 source 使用本地服务 ID；输出共享 64 KiB 预算，在 UTF-8 边界截断并标记。`isError` 保留有界正文；传输/RPC 错误只分类报告，终端不直接打印远程错误正文、headers 或 session ID。
 
-MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，HTTP 有连接 session 时尝试 DELETE，stdio 关闭 stdin 后在清理预算内等待进程退出，超时或失败则终止整个进程组，失败不重试。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
+MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远端未收到或未处理请求；每客户端关闭使用独立最多 3 秒 context，HTTP 有连接 session 时尝试 DELETE，stdio 关闭 stdin 后在清理预算内等待进程退出，超时或失败则终止整个进程组，kill 后等待回收最多再等 1 秒，不无限挂起，失败不重试。超时、读写错误、协议错误都会统一使 stdio 连接失效。关闭立即禁用后续调用，但不撤销已经发出的请求。远程工具完成不等于任务验收，正常 stop Hook 语义不变。远程服务收费与限流由提供方决定；DeepSeek 正常任务与摘要请求仍可能收费。
 
 ## 配置
 
@@ -444,6 +444,7 @@ MCP 请求不自动重试、重连或重新初始化。超时/取消不证明远
 | `-request-timeout` | 每次模型请求总超时 `120s` |
 | `-bash-timeout` | 默认 `60s`，最大 `300s`；工具可指定 1–300 秒覆盖值 |
 | `-mcp-config` | 默认真实 workdir 下的 `mcp.json`；显式相对路径按启动 CWD 解析，缺失报错 |
+| `-allow-mcp-stdio` | 默认 `false`；显式允许启动配置的 stdio MCP 本地进程，未传入时启动阶段跳过（含 plan 模式） |
 | `-log-file` | 默认 `<真实 workdir>/.pigo/logs/<session-id>.log`（每个会话独立 JSONL 诊断日志，`<session-id>` 为会话 JSONL 文件名去掉 `.jsonl`；目录 0700、文件 0600，超过 8 MiB 轮转为 `<session-id>.log.1`）；显式 `PATH` 表示所有会话共用的单文件（相对路径按启动 CWD 解析）；`off` 关闭；日志文件不可被 `write`/`edit` 修改 |
 
 API Key 只从 `DEEPSEEK_API_KEY` 读取，不写入会话。普通参数 flag 优先于环境变量；会话恢复的模型以会话元数据为准。使用 `-h` 查看简要帮助。
@@ -458,7 +459,7 @@ API 使用 `/chat/completions`、SSE 和 tool calling，普通任务显式发送
 
 - 启动与会话：`startup`（workdir、model、base_url 仅 `scheme://host`、模式、权限模式、限额、会话/日志路径等，不含 API Key）、`session.open`、`session.warning`、`session.switch`。
 - 任务与模型：`turn.begin`、`turn.end`（`error` 字段为原始错误文本）、`model.request`、`model.response`（finish_reason、字节数、工具调用名、耗时）、`model.error`、`model.retry`、`context.reactive`、`model.invalid_response`、`workflow.stop`、`workflow.awaiting_approval`、`plan.execute`、`plan.execute_error`。
-- 工具与授权：`tool.call`（参数只记有界预览）、`tool.result`（failed/code/status/error 摘要/exit/timeout/字节数/耗时）、`tool.preflight_rejected`、`permission.request`、`permission.result`、`mcp.init_failed`、`mcp.cleanup_warning`。
+- 工具与授权：`tool.call`（参数只记有界预览）、`tool.result`（failed/code/status/error 摘要/exit/timeout/字节数/耗时）、`tool.preflight_rejected`、`permission.request`、`permission.result`、`mcp.init_failed`、`mcp.stdio_skipped`、`mcp.cleanup_warning`。
 - 压缩：`compaction.begin`、`compaction.success`、`compaction.failure`（含原始错误文本）、`compaction.circuit_open`。
 - 子 Agent：`subagent.dispatch`、`subagent.dispatch_done`、`subagent.begin`、`subagent.end`。`subagent.end` 同时记录返回给父 Agent 的本地分类 `error_category`（如 `model_failed`）与原始错误文本 `error`（如 `maximum model requests reached (10)`、`unknown tool call: ...`、`HTTP 400`），用于定位兜底分类的真实原因；原始文本只写本地日志，不透传回模型上下文，`subagentResult.Error` 语义不变。
 

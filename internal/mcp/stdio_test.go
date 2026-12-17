@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,8 +85,31 @@ func runStdioHelper(mode string) int {
 		case "serverreq":
 			helperWrite(map[string]any{"jsonrpc": "2.0", "id": 999, "method": "sampling/createMessage", "params": map[string]any{}})
 			continue
+		case "malformed":
+			helperWriteRaw([]byte("this is not json"))
+			continue
+		case "wrongid":
+			helperWrite(map[string]any{"jsonrpc": "2.0", "id": 999999, "result": map[string]any{}})
+			continue
+		case "bigline":
+			helperWriteRaw([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"content":[{"type":"text","text":"` + strings.Repeat("x", maxStdioMessage) + `"}]}}`))
+			continue
+		case "bigqueue":
+			for i := 0; i < 5; i++ {
+				helperWrite(map[string]any{"jsonrpc": "2.0", "id": 1000 + i, "result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": strings.Repeat("x", 1_000_000)}},
+				}})
+			}
+			continue
 		}
-		helperWrite(map[string]any{"jsonrpc": "2.0", "method": "notifications/message", "params": map[string]any{}})
+		if raw := os.Getenv("PIGO_MCP_STDIO_HELPER_NOTIFY"); raw != "" {
+			n, _ := strconv.Atoi(raw)
+			for i := 0; i < n; i++ {
+				helperWrite(map[string]any{"jsonrpc": "2.0", "method": "notifications/message", "params": map[string]any{}})
+			}
+		} else {
+			helperWrite(map[string]any{"jsonrpc": "2.0", "method": "notifications/message", "params": map[string]any{}})
+		}
 		switch call.Name {
 		case "echo":
 			helperWrite(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
@@ -101,14 +126,29 @@ func runStdioHelper(mode string) int {
 			if _, ok := os.LookupEnv("DEEPSEEK_API_KEY"); ok {
 				key = "set"
 			}
+			secret := "unset"
+			if _, ok := os.LookupEnv("PIGO_MCP_TEST_SECRET"); ok {
+				secret = "set"
+			}
+			path := "unset"
+			if _, ok := os.LookupEnv("PATH"); ok {
+				path = "set"
+			}
 			helperWrite(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
-				"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("cwd=%s;key=%s;custom=%s", cwd, key, os.Getenv("CUSTOM_TOKEN"))}},
+				"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("cwd=%s;key=%s;custom=%s;secret=%s;path=%s", cwd, key, os.Getenv("CUSTOM_TOKEN"), secret, path)}},
 			}})
 		default:
 			helperWrite(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": "unknown tool"}})
 		}
 	}
+	if mode == "ignoreclose" {
+		time.Sleep(5 * time.Second)
+	}
 	return 0
+}
+
+func helperWriteRaw(b []byte) {
+	_, _ = os.Stdout.Write(append(b, '\n'))
 }
 
 func helperWrite(v any) {
@@ -139,6 +179,7 @@ func stdioServer(t *testing.T, mode string) config.MCPServer {
 
 func TestStdioInitializeDiscoverCallClose(t *testing.T) {
 	t.Setenv("DEEPSEEK_API_KEY", "test-secret")
+	t.Setenv("PIGO_MCP_TEST_SECRET", "must-not-leak")
 	server := stdioServer(t, "normal")
 	c := New(server)
 	ctx := context.Background()
@@ -174,7 +215,7 @@ func TestStdioInitializeDiscoverCallClose(t *testing.T) {
 	if err != nil || result.IsError {
 		t.Fatalf("envcheck call: %+v %v", result, err)
 	}
-	want := fmt.Sprintf("cwd=%s;key=unset;custom=abc", server.Workdir)
+	want := fmt.Sprintf("cwd=%s;key=unset;custom=abc;secret=unset;path=set", server.Workdir)
 	if result.Text != want {
 		t.Fatalf("envcheck text: %q want %q", result.Text, want)
 	}
@@ -249,5 +290,193 @@ func TestStdioCloseWithoutInitialize(t *testing.T) {
 	c := New(stdioServer(t, "normal"))
 	if err := c.Close(context.Background()); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestStdioEnvAllowlistCwdAndExplicitKey(t *testing.T) {
+	t.Setenv("PIGO_MCP_TEST_SECRET", "host-secret")
+	t.Setenv("DEEPSEEK_API_KEY", "host-key")
+	server := stdioServer(t, "normal")
+	sub := filepath.Join(server.Workdir, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realSub, err := filepath.EvalSymlinks(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Cwd = realSub
+	c := New(server)
+	ctx := context.Background()
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	result, err := c.Call(ctx, ModelName("local", "envcheck"), `{}`)
+	if err != nil || result.IsError {
+		t.Fatalf("envcheck: %+v %v", result, err)
+	}
+	want := fmt.Sprintf("cwd=%s;key=unset;custom=abc;secret=unset;path=set", realSub)
+	if result.Text != want {
+		t.Fatalf("envcheck text: %q want %q", result.Text, want)
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := c.Close(closeCtx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	explicit := stdioServer(t, "normal")
+	explicit.Env["DEEPSEEK_API_KEY"] = "configured"
+	c = New(explicit)
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("initialize explicit: %v", err)
+	}
+	result, err = c.Call(ctx, ModelName("local", "envcheck"), `{}`)
+	if err != nil || result.IsError || !strings.Contains(result.Text, ";key=set;") {
+		t.Fatalf("explicit envcheck: %+v %v", result, err)
+	}
+	closeCtx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	if err := c.Close(closeCtx2); err != nil {
+		t.Fatalf("close explicit: %v", err)
+	}
+}
+
+func TestStdioNotificationFloodBounded(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		count   string
+		wantErr bool
+	}{
+		{"allowed_60", "60", false},
+		{"over_64", "65", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := stdioServer(t, "normal")
+			server.Env["PIGO_MCP_STDIO_HELPER_NOTIFY"] = tc.count
+			c := New(server)
+			if err := c.Initialize(ctx); err != nil {
+				t.Fatalf("initialize: %v", err)
+			}
+			name := ModelName("local", "echo")
+			result, err := c.Call(ctx, name, `{"text":"hi"}`)
+			if tc.wantErr {
+				if err == nil || !result.IsError || result.Error != "call_failed" {
+					t.Fatalf("call: %+v %v", result, err)
+				}
+				start := time.Now()
+				if _, err := c.Call(ctx, name, `{}`); err == nil {
+					t.Fatal("second call succeeded after protocol error")
+				}
+				if elapsed := time.Since(start); elapsed > time.Second {
+					t.Fatalf("dead call took too long: %s", elapsed)
+				}
+			} else if err != nil || result.IsError || result.Text != "echo:hi" {
+				t.Fatalf("call: %+v %v", result, err)
+			}
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := c.Close(closeCtx); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+		})
+	}
+}
+
+func TestStdioOversizeAndMalformedFailFast(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"malformed", "wrongid", "bigline", "bigqueue"} {
+		t.Run(mode, func(t *testing.T) {
+			c := New(stdioServer(t, mode))
+			if err := c.Initialize(ctx); err != nil {
+				t.Fatalf("initialize: %v", err)
+			}
+			name := ModelName("local", "echo")
+			result, err := c.Call(ctx, name, `{}`)
+			if err == nil || !result.IsError || result.Error != "call_failed" {
+				t.Fatalf("call: %+v %v", result, err)
+			}
+			start := time.Now()
+			if _, err := c.Call(ctx, name, `{}`); err == nil {
+				t.Fatal("second call succeeded after protocol error")
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("dead call took too long: %s", elapsed)
+			}
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := c.Close(closeCtx); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+		})
+	}
+}
+
+func TestStdioCloseHardTimeout(t *testing.T) {
+	ctx := context.Background()
+	c := New(stdioServer(t, "ignoreclose"))
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.Close(closeCtx)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("close error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("close took too long: %s", elapsed)
+	}
+}
+
+func TestStdioWorkdirAndCwdRequired(t *testing.T) {
+	ctx := context.Background()
+	for _, mut := range []func(*config.MCPServer){
+		func(s *config.MCPServer) { s.Workdir = "" },
+		func(s *config.MCPServer) { s.Workdir = "relative" },
+		func(s *config.MCPServer) { s.Cwd = "relative" },
+	} {
+		server := stdioServer(t, "normal")
+		mut(&server)
+		c := New(server)
+		if err := c.Initialize(ctx); err == nil {
+			t.Fatal("initialize succeeded with invalid workdir/cwd")
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+}
+
+func TestStdioConcurrentCallAndClose(t *testing.T) {
+	ctx := context.Background()
+	c := New(stdioServer(t, "normal"))
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.Call(ctx, ModelName("local", "echo"), `{"text":"hi"}`)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(20 * time.Millisecond)
+		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = c.Close(closeCtx)
+	}()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("concurrent call/close deadlocked")
 	}
 }
